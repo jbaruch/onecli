@@ -309,6 +309,67 @@ fn upstream_header_timeout() -> Duration {
     })
 }
 
+fn is_gmail_history(method: &hyper::Method, scheme: &str, host: &str, path: &str) -> bool {
+    method == hyper::Method::GET
+        && scheme == "https"
+        && host
+            .strip_suffix(":443")
+            .unwrap_or(host)
+            .eq_ignore_ascii_case("gmail.googleapis.com")
+        && path == "/gmail/v1/users/me/history"
+}
+
+struct GmailHistoryHeaders {
+    id: uuid::Uuid,
+    start: std::time::Instant,
+    outcome: &'static str,
+    status: Option<u16>,
+}
+
+impl GmailHistoryHeaders {
+    fn start() -> Self {
+        let id = uuid::Uuid::new_v4();
+        info!(history_attempt_id = %id, "Gmail history upstream send started");
+        Self {
+            id,
+            start: std::time::Instant::now(),
+            outcome: "cancelled",
+            status: None,
+        }
+    }
+}
+
+impl Drop for GmailHistoryHeaders {
+    fn drop(&mut self) {
+        // A pending send can be dropped when the downstream disconnects.
+        // This observes cancellation, not why the connection closed.
+        info!(
+            history_attempt_id = %self.id,
+            elapsed_ms = self.start.elapsed().as_millis() as u64,
+            outcome = self.outcome,
+            status = self.status,
+            "Gmail history upstream send finished",
+        );
+    }
+}
+
+async fn send_for_headers(
+    timeout: Duration,
+    send: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    observe_gmail_history: bool,
+) -> Result<Result<reqwest::Response, reqwest::Error>, tokio::time::error::Elapsed> {
+    let mut trace = observe_gmail_history.then(GmailHistoryHeaders::start);
+    let result = tokio::time::timeout(timeout, send).await;
+    if let Some(trace) = trace.as_mut() {
+        (trace.outcome, trace.status) = match &result {
+            Ok(Ok(response)) => ("headers_received", Some(response.status().as_u16())),
+            Ok(Err(_)) => ("send_failed", None),
+            Err(_) => ("header_deadline", None),
+        };
+    }
+    result
+}
+
 /// Mint any deferred credentials and fold their rules into the request's
 /// injection set. Called once the request is allowed — see
 /// [`crate::connect::PendingInjection`] (this crate's `connect`).
@@ -1142,7 +1203,12 @@ pub async fn forward_request(
     // Without this bound, an upstream that accepts the request and then never
     // answers leaves the forwarding future pending forever while the client
     // sees only its own eventual timeout (issue #493).
-    let upstream_resp = match tokio::time::timeout(upstream_header_timeout(), upstream.send()).await
+    let upstream_resp = match send_for_headers(
+        upstream_header_timeout(),
+        upstream.send(),
+        is_gmail_history(&method, scheme, host, parts.uri.path()),
+    )
+    .await
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
@@ -1809,6 +1875,147 @@ fn send_failure(e: reqwest::Error, url: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gmail_history_header_trace_distinguishes_send_outcomes() {
+        use std::io::{self, Write};
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone, Default)]
+        struct TraceOutput(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for TraceOutput {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = TraceOutput::default();
+        let writer = output.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter("off,proxy::forward=info")
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let path = "/gmail/v1/users/me/history";
+        let host = "gmail.googleapis.com:443";
+        let deadline = Duration::from_secs(1);
+        let headers = || {
+            std::future::ready(Ok(reqwest::Response::from(
+                Response::builder()
+                    .status(206)
+                    .body(reqwest::Body::from("private-body"))
+                    .unwrap(),
+            )))
+        };
+        let response = send_for_headers(
+            deadline,
+            headers(),
+            is_gmail_history(&hyper::Method::GET, "https", host, path),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 206);
+
+        let send = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("invalid-url")
+            .send();
+        assert!(matches!(
+            send_for_headers(deadline, send, true).await,
+            Ok(Err(_))
+        ));
+        assert!(send_for_headers(deadline, std::future::pending(), true)
+            .await
+            .is_err());
+
+        // Hyper owns the forwarding future. Close the caller side while the
+        // send is pending, using the same HTTP/1 defaults as the TLS tunnel.
+        let (mut caller, gateway) = tokio::io::duplex(1024);
+        caller
+            .write_all(
+                b"GET /gmail/v1/users/me/history?startHistoryId=private-cursor HTTP/1.1\r\n\
+                  Host: gmail.googleapis.com\r\nAuthorization: Bearer private-token\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        {
+            let service = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                let observe = is_gmail_history(req.method(), "https", host, req.uri().path());
+                let _ = send_for_headers(deadline, std::future::pending(), observe).await;
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+            });
+            let mut connection = std::pin::pin!(hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(gateway), service));
+            assert!(futures_util::poll!(connection.as_mut()).is_pending());
+            drop(caller);
+            let _ = tokio::time::timeout(deadline / 2, connection)
+                .await
+                .expect("caller disconnect should stop the service before the header deadline");
+        }
+
+        for (method, host, path) in [
+            (hyper::Method::POST, host, path),
+            (hyper::Method::GET, "gmail.googleapis.com.example", path),
+            (hyper::Method::GET, "gmail.googleapis.com:444", path),
+            (hyper::Method::GET, host, "/gmail/v1/users/me/messages"),
+            (hyper::Method::GET, host, "/gmail/v1/users/other/history"),
+        ] {
+            assert!(matches!(
+                send_for_headers(
+                    deadline,
+                    headers(),
+                    is_gmail_history(&method, "https", host, path),
+                )
+                .await,
+                Ok(Ok(_))
+            ));
+        }
+
+        let output = output.0.lock().unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+            .collect();
+        assert_eq!(events.len(), 8);
+        for (pair, outcome) in events.chunks_exact(2).zip([
+            "headers_received",
+            "send_failed",
+            "header_deadline",
+            "cancelled",
+        ]) {
+            let started = &pair[0];
+            let finished = &pair[1];
+            assert_eq!(started["message"], "Gmail history upstream send started");
+            assert_eq!(finished["message"], "Gmail history upstream send finished");
+            let id = started["history_attempt_id"].as_str().unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
+            assert_eq!(finished["history_attempt_id"], id);
+            assert_eq!(finished["outcome"], outcome);
+            assert!(finished["elapsed_ms"].is_u64());
+            assert_eq!(started.as_object().unwrap().len(), 2);
+            if outcome == "headers_received" {
+                assert_eq!(finished["status"], 206);
+                assert_eq!(finished.as_object().unwrap().len(), 5);
+            } else {
+                assert!(finished.get("status").is_none());
+                assert_eq!(finished.as_object().unwrap().len(), 4);
+            }
+        }
+    }
 
     // ── is_forwarded_request_header ──────────────────────────────────────
 
