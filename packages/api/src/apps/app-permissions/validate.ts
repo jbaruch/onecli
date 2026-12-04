@@ -39,13 +39,16 @@ export const assertToolIdsValid = (
   }
 };
 
-/** The provider's full concrete tool-id set — the universe the grant
- * compiler derives the blocked complement from. Empty for a catalog-less
- * provider. */
-export const catalogToolIds = (provider: string): string[] => {
+/** The provider's concrete tool ids. Implicit grant rows exclude opt-in tools. */
+export const catalogToolIds = (
+  provider: string,
+  { includeOptIn = true } = {},
+): string[] => {
   const def = getAppPermissionDefinition(provider);
   if (!def) return [];
-  return def.groups.flatMap((g) => g.tools.map((t) => t.id));
+  return def.groups.flatMap((g) =>
+    g.tools.filter((t) => includeOptIn || !t.grantOptIn).map((t) => t.id),
+  );
 };
 
 /** Whether a customized grant of `provider` ends in a terminal whole-app

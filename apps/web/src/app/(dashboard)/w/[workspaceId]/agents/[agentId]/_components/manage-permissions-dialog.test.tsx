@@ -34,6 +34,21 @@ vi.mock("@/hooks/use-app-permissions", () => ({
           },
         ],
       },
+      {
+        provider: "gmail",
+        groups: [
+          {
+            category: "read",
+            tools: [
+              {
+                id: "search_messages",
+                name: "Search messages",
+                description: "read",
+              },
+            ],
+          },
+        ],
+      },
     ],
   }),
 }));
@@ -69,12 +84,15 @@ const customGrant: AgentGrantConnection = {
   resources: null,
 };
 
-const renderDialog = (grant: AgentGrantConnection | undefined) =>
+const renderDialog = (
+  grant: AgentGrantConnection | undefined,
+  connection = CONNECTION,
+) =>
   render(
     <TooltipProvider>
       <ManagePermissionsDialog
         agentId="agent-1"
-        connection={CONNECTION}
+        connection={connection}
         grant={grant}
         readOnly={false}
         onClose={() => {}}
@@ -155,4 +173,39 @@ describe("ManagePermissionsDialog: a catalog that blocks unlisted requests", () 
       expect.anything(),
     );
   });
+});
+
+describe("ManagePermissionsDialog: Gmail History is API-only", () => {
+  beforeEach(() => mutate.mockClear());
+
+  it.each(["allow", "ask"] as const)(
+    "keeps the API-only %s selection when saving visible permissions",
+    async (selection) => {
+      const gmailGrant = {
+        ...customGrant,
+        provider: "gmail",
+        allow: [
+          "search_messages",
+          ...(selection === "allow" ? ["list_history"] : []),
+        ],
+        ask: selection === "ask" ? ["list_history"] : [],
+      };
+      renderDialog(gmailGrant, { ...CONNECTION, provider: "gmail" });
+      expect(screen.queryByText("List mailbox history")).toBeNull();
+      await userEvent.click(toolOption("Search messages", "Never"));
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(mutate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: {
+            access: "custom",
+            allow: gmailGrant.allow.filter((id) => id !== "search_messages"),
+            ask: gmailGrant.ask,
+            otherReads: "never",
+            otherWrites: "never",
+          },
+        }),
+        expect.anything(),
+      );
+    },
+  );
 });

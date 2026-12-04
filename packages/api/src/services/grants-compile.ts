@@ -57,19 +57,18 @@ const defaultUnlisted = (provider: string): UnlistedChoice =>
   catalogBlocksUnlisted(provider) ? "never" : "ask";
 
 /**
- * What a new attach writes: every catalog tool allowed, requests outside the
- * tool list needing approval (AWS included: Needs approval is a valid
+ * What a new attach writes: every non-opt-in catalog tool allowed, other
+ * requests needing approval (AWS included: Needs approval is a valid
  * catch-all there, only Always allow is not). An app with no catalog has no
  * tool list to split on, so it keeps full access.
  */
 export const defaultConnectionGrant = (
   provider: string,
 ): ConnectionGrantInput => {
-  const tools = catalogToolIds(provider);
-  if (tools.length === 0) return { access: "full" };
+  if (catalogToolIds(provider).length === 0) return { access: "full" };
   return {
     access: "custom",
-    allow: sorted(tools),
+    allow: sorted(catalogToolIds(provider, { includeOptIn: false })),
     ask: [],
     otherReads: "ask",
     otherWrites: "ask",
@@ -121,8 +120,8 @@ const unlistedRule = (
  * mutations on one `POST /graphql` - is not solved by ordering at all but by
  * the fail-closed `graphqlOps` body discrimination: a mutation body never
  * matches the query tool's allow row, falls through, and dies on the blocked
- * row regardless of this ordering: the blocked complement always carries every
- * tool the user did not pick, and sits BEFORE the terminal, so an unpicked
+ * row regardless of this ordering: the blocked complement carries every
+ * non-opt-in tool the user did not pick, and sits BEFORE the terminal, so an unpicked
  * catalogued mutation never reaches the approval terminal. */
 export const compileConnectionStack = (
   nameBase: string,
@@ -145,7 +144,9 @@ export const compileConnectionStack = (
   const ask = sorted(input.ask);
   const chosen = new Set([...allow, ...ask]);
   const blocked = sorted(
-    catalogToolIds(provider).filter((t) => !chosen.has(t)),
+    catalogToolIds(provider, { includeOptIn: false }).filter(
+      (t) => !chosen.has(t),
+    ),
   );
   const stack: CompiledRule[] = [];
   if (allow.length > 0) {
@@ -308,8 +309,8 @@ const unlistedChoiceForTool = (
 /** Fold one connection's stack rows back into the tri-state intent, plus the
  * two catch-all choices ("All other reads" / "All other writes"). A catalog
  * tool the stack doesn't name reads as the catch-all choice it falls to
- * (`unlistedChoiceForTool`), never as Never: the blocked row names every tool
- * that is. */
+ * (`unlistedChoiceForTool`). Opt-in tools stay unnamed unless explicitly
+ * selected, so reading and saving a grant never pins their inherited choice. */
 export const stackToGrant = (
   rows: PolicyRuleRow[],
   provider: string,
@@ -351,7 +352,7 @@ export const stackToGrant = (
   const named = new Set(rows.flatMap((r) => r.targets[0]?.appTools ?? []));
   const addedLater = (getAppPermissionDefinition(provider)?.groups ?? [])
     .flatMap((g) => g.tools)
-    .filter((tool) => !named.has(tool.id));
+    .filter((tool) => !tool.grantOptIn && !named.has(tool.id));
   const addedAs = (choice: UnlistedChoice) =>
     addedLater
       .filter(

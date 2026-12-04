@@ -137,6 +137,29 @@ describe("agent grants routes", () => {
     expect(services.getAgentGrants).toHaveBeenCalledWith(SCOPE, "a1");
   });
 
+  it("accepts an explicit Gmail history selection via the connection grant API", async () => {
+    const input = {
+      access: "custom",
+      allow: ["search_messages", "list_history"],
+      ask: [],
+      otherReads: "ask",
+      otherWrites: "ask",
+    };
+    const res = await app.request("/v1/agents/a1/grants/connections/c1", {
+      method: "PUT",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    expect(res.status).toBe(200);
+    expect(services.setConnectionGrant).toHaveBeenCalledWith(
+      SCOPE,
+      "a1",
+      "c1",
+      input,
+      "user-1",
+    );
+  });
+
   it("PUT rejects a malformed body with 422 and the standard error shape", async () => {
     const res = await app.request("/v1/agents/a1/grants/connections/c1", {
       method: "PUT",

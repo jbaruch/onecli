@@ -116,4 +116,18 @@ describe("grantIntentFromChoices", () => {
       ...ALLOW_BOTH,
     });
   });
+
+  it("does not drop an API-only approval override when all visible rows allow", () => {
+    expect(
+      grantIntentFromChoices(TOOLS, ALLOW, ALLOW_BOTH, {
+        allow: [],
+        ask: ["list_history"],
+      }),
+    ).toEqual({
+      access: "custom",
+      allow: TOOLS,
+      ask: ["list_history"],
+      ...ALLOW_BOTH,
+    });
+  });
 });

@@ -29,6 +29,11 @@ export interface AppTool {
   aliasPatterns?: string[];
   method?: string;
   methods?: string[];
+  /** API-only connection-grant tool. When not explicitly selected it follows
+   * the catch-all; the dashboard's Never option would misrepresent that. */
+  grantOptIn?: true;
+  /** Use only the tool's declared hosts, without provider injection mirrors. */
+  catalogHostsOnly?: true;
   /**
    * GraphQL operation discrimination for tools sharing one `POST /graphql`
    * endpoint. When set, the tool matches a request only if the buffered body
@@ -188,7 +193,7 @@ export const toAppPermissionDefinitionSummary = (
   provider: def.provider,
   groups: def.groups.map((group) => ({
     category: group.category,
-    tools: group.tools.map(toToolSummary),
+    tools: group.tools.filter((tool) => !tool.grantOptIn).map(toToolSummary),
     ...(group.wildcard
       ? {
           wildcard: toToolSummary(group.wildcard),
