@@ -1,12 +1,17 @@
 import type { Prisma } from "@onecli/db";
 import { describe, expect, it } from "vitest";
 import { getAppPermissionDefinitions } from "../apps/app-permissions";
-import { catalogToolIds } from "../apps/app-permissions/validate";
+import {
+  assertToolIdsValid,
+  catalogToolIds,
+} from "../apps/app-permissions/validate";
 import {
   compileConnectionStack,
   defaultConnectionGrant,
   stackToGrant,
 } from "./grants-compile";
+import { evaluateNew } from "./policy-translation/evaluator";
+import type { NewRule } from "./policy-translation/types";
 
 /** The terminal "everything else" row (see `compileConnectionStack`). */
 describe("compileConnectionStack: unlisted requests", () => {
@@ -356,6 +361,92 @@ describe("stackToGrant: round-trips the catch-all choices", () => {
     expect(grant.allow).toEqual(["get_issue"]);
     expect(grant.ask).toEqual(["list_issues"]);
   });
+
+  it.each(choices)(
+    "unselected Gmail history keeps Other reads = %s on save",
+    (otherReads) => {
+      const input = {
+        access: "custom" as const,
+        allow: ["search_messages"],
+        ask: [],
+        otherReads,
+        otherWrites: "ask" as const,
+      };
+      const stack = compileConnectionStack("G", "gmail", input);
+      expect(stack.flatMap((r) => r.tools)).not.toContain("list_history");
+      expect(stackToGrant(asRows(stack), "gmail")).toEqual(input);
+    },
+  );
+});
+
+it("selects exact Gmail history for just the agent and serving connection", () => {
+  assertToolIdsValid("gmail", ["list_history"]);
+  const defaultGrant = defaultConnectionGrant("gmail");
+  if (defaultGrant.access !== "custom")
+    throw new Error("Expected a Gmail catalog");
+  const rules = (
+    agentId: string,
+    connectionId: string,
+    allow: string[],
+  ): NewRule[] =>
+    compileConnectionStack("G", "gmail", { ...defaultGrant, allow }).map(
+      ({ name, action, requireApproval, tools, method }, priority) => ({
+        scope: "workspace",
+        priority,
+        isDefault: false,
+        source: "grant",
+        name,
+        identities: [{ type: "agent", id: agentId }],
+        targets: [
+          {
+            kind: "connection",
+            connectionId,
+            provider: "gmail",
+            tools,
+            method,
+          },
+        ],
+        action,
+        requireApproval,
+        rateLimit: null,
+        rateLimitWindow: null,
+        conditions: null,
+      }),
+    );
+  const policy = [
+    ...rules("scheduled", "work", ["list_history"]),
+    ...rules("scheduled", "personal", defaultGrant.allow),
+    ...rules("other", "work", defaultGrant.allow),
+  ];
+  const history = "/gmail/v1/users/me/history";
+  const request = {
+    host: "gmail.googleapis.com",
+    method: "GET",
+    path: `${history}?startHistoryId=123&labelId=SENT`,
+    agentId: "scheduled",
+    winningConnectionId: "work",
+    hasInjections: true,
+    isLlmHost: false,
+  };
+  expect(evaluateNew(policy, request)).toEqual({ action: "allow" });
+  const approval = { action: "allow", requireApproval: true };
+  for (const change of [
+    { winningConnectionId: "personal" },
+    { agentId: "other" },
+    { method: "HEAD" },
+    { method: "POST" },
+    { path: "/gmail/v1/users/someone/history" },
+    { path: `${history}/` },
+    { path: `${history}/123` },
+  ]) {
+    expect(
+      evaluateNew(policy, { ...request, ...change }),
+      JSON.stringify(change),
+    ).toEqual(approval);
+  }
+  expect(
+    evaluateNew(policy, { ...request, path: "/gmail/v1/users/me/messages" }),
+  ).toEqual({ action: "block" });
 });
 
 describe("defaultConnectionGrant", () => {

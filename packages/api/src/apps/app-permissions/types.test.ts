@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { gmailPermissions } from "./gmail";
 import {
   allGroupTools,
   toAppPermissionDefinitionSummary,
@@ -49,6 +50,14 @@ const definition: AppPermissionDefinition = {
 };
 
 describe("toAppPermissionDefinitionSummary", () => {
+  it("omits the API-only Gmail history tool from dashboard permission definitions", () => {
+    const tools = toAppPermissionDefinitionSummary(
+      gmailPermissions,
+    ).groups.flatMap((group) => group.tools.map((tool) => tool.id));
+    expect(tools).toContain("search_messages");
+    expect(tools).not.toContain("list_history");
+  });
+
   it("keeps identity fields and group structure, drops the endpoint mapping", () => {
     const summary = toAppPermissionDefinitionSummary(definition);
     expect(summary).toEqual({

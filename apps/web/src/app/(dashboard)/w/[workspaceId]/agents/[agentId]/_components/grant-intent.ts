@@ -30,16 +30,31 @@ export const grantIntentFromChoices = (
   toolIds: string[],
   choices: Record<string, ToolChoice>,
   other: OtherChoices,
+  apiOnly?: { allow: string[]; ask: string[] },
 ): ConnectionGrantInput => {
   const allAllow =
     toolIds.length > 0 && toolIds.every((id) => choices[id] === "allow");
   const otherAllAllow =
     other.otherReads === "allow" && other.otherWrites === "allow";
-  if (allAllow && otherAllAllow) return { access: "full" };
+  // A tool not in the grid is edited through the API. Keep its selection
+  // (including approval overrides) even when every visible row allows.
+  if (
+    allAllow &&
+    otherAllAllow &&
+    !apiOnly?.allow.length &&
+    !apiOnly?.ask.length
+  )
+    return { access: "full" };
   return {
     access: "custom",
-    allow: toolIds.filter((id) => choices[id] === "allow"),
-    ask: toolIds.filter((id) => choices[id] === "ask"),
+    allow: [
+      ...toolIds.filter((id) => choices[id] === "allow"),
+      ...(apiOnly?.allow ?? []),
+    ],
+    ask: [
+      ...toolIds.filter((id) => choices[id] === "ask"),
+      ...(apiOnly?.ask ?? []),
+    ],
     ...other,
   };
 };

@@ -41,6 +41,8 @@ struct CatalogTool {
     /// doubtful body classifies as `"mutation"`.
     graphql_ops: Option<String>,
     google_write_ops: Option<String>,
+    #[serde(default)]
+    catalog_hosts_only: bool,
 }
 
 type Catalog = HashMap<String, HashMap<String, CatalogTool>>;
@@ -109,11 +111,10 @@ fn variant_rule(
 /// Could a tool-scoped app target's HOST surface cover this request? The
 /// body-buffer pre-check (#999): a tool reaches a request through its own
 /// catalog host or through the app's injection mirror — the same host
-/// disjunction `app_target_matches` uses, with path/method/conditions
-/// deliberately ignored (the pre-check must be a superset of real matching:
-/// over-buffering costs memory, under-buffering would decide a body rule
-/// bodiless). Unknown provider or empty tools → false (a whole-app target is
-/// host-only and never consults the body).
+/// disjunction `app_target_matches` uses, conservatively ignoring mirror
+/// opt-outs and tool path/method/conditions. The pre-check must be a superset:
+/// under-buffering would decide a body rule bodiless. Unknown provider or
+/// empty tools → false (a whole-app target never consults the body).
 pub(super) fn app_target_could_match_host(
     provider: &str,
     tools: &[String],
@@ -165,10 +166,9 @@ pub(super) fn any_body_discriminated_for_host(
 /// **injection registry** (`apps`) so a rule governs exactly the hosts the
 /// app's credential is injected on — closing the class where a request is
 /// credentialed but no rule matches it (e.g. Gmail's legacy
-/// `www.googleapis.com/gmail/` mirror of `gmail.googleapis.com`). It is a UNION
-/// with the catalog's own tool host, so it only ever widens matching (never drops
-/// an existing match) and still covers a catalog provider absent from the
-/// injection registry. An unknown provider or tool id matches nothing (fail-safe).
+/// `www.googleapis.com/gmail/` mirror of `gmail.googleapis.com`). That union
+/// supplements the catalog hosts, which still match even if the provider is
+/// absent from the injection registry. An unknown provider or tool id never matches.
 ///
 /// - **Whole-app** (empty tools): matches any host the app injects on — the app's
 ///   FULL injection surface (host-only, any path/method, conditions ignored — the
@@ -176,8 +176,8 @@ pub(super) fn any_body_discriminated_for_host(
 ///   empty-tools `connection` target decode here) — including a broad credential
 ///   zone like AWS's `*.amazonaws.com`.
 /// - **Tool-scoped**: a tool matches on its own catalog host OR an injection
-///   **mirror** of the app — a path-scoped mirror, or (for a single-host-family
-///   app, all tools on one host) any host the app injects on, its regional/apex
+///   **mirror** of the app unless the tool opts out. An injection mirror is a
+///   path-scoped mirror or (for a single-host-family app) any host the app injects on, its regional/apex
 ///   twins like datadog `.datadoghq.eu` / sentry apex — then its path×method
 ///   (subject to conditions). It does NOT fold a MULTI-host injection zone (AWS's
 ///   per-service `*.amazonaws.com`), so a tool rule can't bleed across sibling
@@ -219,7 +219,7 @@ pub(super) fn app_target_matches(
             return false;
         };
         let host_ok = tool.hosts.iter().any(|h| host_matches(request_host, h));
-        if !host_ok && !host_via_mirror {
+        if !(host_ok || (host_via_mirror && !tool.catalog_hosts_only)) {
             return false;
         }
         if let Some(ops) = &tool.google_write_ops {
@@ -367,6 +367,7 @@ mod tests {
             methods: vec![],
             graphql_ops: None,
             google_write_ops: None,
+            catalog_hosts_only: false,
         };
         let map = |pairs: &[(&str, CatalogTool)]| -> HashMap<String, CatalogTool> {
             pairs
@@ -380,6 +381,7 @@ mod tests {
                             methods: v.methods.clone(),
                             graphql_ops: v.graphql_ops.clone(),
                             google_write_ops: v.google_write_ops.clone(),
+                            catalog_hosts_only: v.catalog_hosts_only,
                         },
                     )
                 })
@@ -1516,6 +1518,42 @@ mod tests {
             "GET",
             "/calendar/v3/x"
         ));
+    }
+
+    #[test]
+    fn gmail_history_tool_matches_only_the_canonical_get_endpoint() {
+        let path = "/gmail/v1/users/me/history?startHistoryId=123&labelId=SENT";
+        assert!(matches(
+            "gmail",
+            &["list_history"],
+            "gmail.googleapis.com",
+            "GET",
+            path
+        ));
+        // The mirror still serves Gmail, but this tool must leave it to
+        // the grant's existing catch-all.
+        assert!(matches("gmail", &[], "www.googleapis.com", "GET", path));
+        for (host, method, path) in [
+            ("www.googleapis.com", "GET", path),
+            ("gmail.googleapis.com", "HEAD", path),
+            ("gmail.googleapis.com", "POST", path),
+            (
+                "gmail.googleapis.com",
+                "GET",
+                "/gmail/v1/users/other/history",
+            ),
+            ("gmail.googleapis.com", "GET", "/gmail/v1/users/me/history/"),
+            (
+                "gmail.googleapis.com",
+                "GET",
+                "/gmail/v1/users/me/history/123",
+            ),
+        ] {
+            assert!(
+                !matches("gmail", &["list_history"], host, method, path),
+                "{host} {method} {path}"
+            );
+        }
     }
 
     #[test]

@@ -3852,6 +3852,18 @@
         "GET"
       ]
     },
+    "list_history": {
+      "hosts": [
+        "gmail.googleapis.com"
+      ],
+      "paths": [
+        "/gmail/v1/users/me/history"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "catalogHostsOnly": true
+    },
     "list_labels": {
       "hosts": [
         "gmail.googleapis.com"

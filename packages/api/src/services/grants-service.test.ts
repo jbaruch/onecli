@@ -144,6 +144,35 @@ beforeEach(() => {
 });
 
 describe("setConnectionGrant", () => {
+  it("publishes an explicit Gmail history selection for the named agent and connection", async () => {
+    state.results.set("appConnection.findFirst", {
+      ...CONNECTION,
+      provider: "gmail",
+    });
+    const result = await setConnectionGrant(
+      SCOPE,
+      AGENT.id,
+      CONNECTION.id,
+      { access: "custom", allow: ["list_history"], ask: [] },
+      "user-1",
+    );
+    expect(result.changed).toBe(true);
+    expect(draftCreates()[0]).toMatchObject({
+      action: "allow",
+      requireApproval: false,
+      identities: { create: [{ agent: { connect: { id: AGENT.id } } }] },
+      targets: {
+        create: [
+          {
+            kind: "connection",
+            appConnection: { connect: { id: CONNECTION.id } },
+            appTools: ["list_history"],
+          },
+        ],
+      },
+    });
+  });
+
   it("full access compiles to ONE whole-app allow rule, source-tagged, and publishes", async () => {
     const result = await setConnectionGrant(
       SCOPE,

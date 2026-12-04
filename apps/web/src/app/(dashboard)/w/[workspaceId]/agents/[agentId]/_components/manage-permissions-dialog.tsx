@@ -194,10 +194,6 @@ export const ManagePermissionsDialog = ({
     });
   };
 
-  // The attached ⇔ allow∪ask ≠ ∅ invariant, mirrored client-side: an
-  // all-Never state is a detach, not a save (the server 422s it too).
-  const allNever =
-    toolIds.length > 0 && toolIds.every((id) => choices[id] === "never");
   const allowAll = (c: Record<string, ToolChoice>) =>
     toolIds.length > 0 && toolIds.every((id) => c[id] === "allow");
   const other = displayedOther(
@@ -217,7 +213,20 @@ export const ManagePermissionsDialog = ({
     other.otherReads === initialOther.otherReads &&
     other.otherWrites === initialOther.otherWrites;
   // What a save writes.
-  const intent = grantIntentFromChoices(toolIds, choices, other);
+  const apiOnly =
+    grant?.access === "custom" && definition
+      ? {
+          allow: grant.allow.filter((id) => !toolIds.includes(id)),
+          ask: grant.ask.filter((id) => !toolIds.includes(id)),
+        }
+      : undefined;
+  const hasApiOnly = !!apiOnly && apiOnly.allow.length + apiOnly.ask.length > 0;
+  const intent = grantIntentFromChoices(toolIds, choices, other, apiOnly);
+  // All visible rows on Never is a detach only if no API-only tools are selected.
+  const allNever =
+    !hasApiOnly &&
+    toolIds.length > 0 &&
+    toolIds.every((id) => choices[id] === "never");
   // Key-stable compare is enough: both sides come from the same source (the
   // stored grant, or the picker's committed draft).
   const resourcesUnchanged =
@@ -331,6 +340,12 @@ export const ManagePermissionsDialog = ({
                 readOnly={readOnly || save.isPending}
                 onChange={setOtherEdits}
               />
+              {hasApiOnly && (
+                <p className="text-muted-foreground text-xs">
+                  This grant also has tool permissions set through the API.
+                  Changes here preserve them.
+                </p>
+              )}
             </>
           )}
         </div>

@@ -31,6 +31,7 @@ export interface CatalogTool {
    * the buffered body fail-closed and matches the tool only on its kind. */
   graphqlOps?: "query" | "mutation";
   googleWriteOps?: "ordinary" | "destructive";
+  catalogHostsOnly?: true;
 }
 
 /** provider → tool id → endpoints. */
@@ -60,6 +61,7 @@ export const buildCatalogJson = (
           ...(tool.googleWriteOps
             ? { googleWriteOps: tool.googleWriteOps }
             : {}),
+          ...(tool.catalogHostsOnly ? { catalogHostsOnly: true } : {}),
         };
       }
     }
