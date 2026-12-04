@@ -2002,7 +2002,7 @@ mod tests {
 
         let events = output.fields();
         assert_eq!(events.len(), 8);
-        for (pair, outcome) in events.chunks_exact(2).zip([
+        for (pair, outcome) in events.as_chunks::<2>().0.iter().zip([
             "headers_received",
             "send_failed",
             "header_deadline",
