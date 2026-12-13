@@ -19,7 +19,7 @@ Trakt's edge rejects a bare HTTP-client user agent on its OAuth endpoint. The AP
 
 ## One OAuth client per workspace
 
-A vault stores one Trakt OAuth client, and each connection's refresh token is bound to the client that minted it. Importing a second account with a different client ID or secret is refused (409, `oauth_client_conflict`) while another live connection depends on the saved client, so it can never overwrite it and break that connection's renewal. Reconnecting the only dependent connection may change the client. To use two Trakt applications, use separate vaults, or import the second account with the same application's client.
+Each vault or organization stores one Trakt OAuth client, and each connection's refresh token is bound to the client that minted it. Importing a second account with a different client ID or secret is refused (409, `oauth_client_conflict`) while another live connection depends on the saved client, so it can never overwrite it and break that connection's renewal. Reconnecting the only dependent connection may change the client. To use two Trakt applications, use separate vaults, or import the second account with the same application's client.
 
 ## Gmail cancellation marker
 

@@ -55,7 +55,6 @@ import {
   listConnections,
   createConnection,
   reconnectConnection,
-  linkConnectionToAppConfig,
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
@@ -65,11 +64,10 @@ import {
   getAppConfig,
   upsertAppConfig,
   deleteAppConfig,
-  saveAppConfigWithoutDisconnect,
-  assertImportedClientCompatible,
   toggleAppConfigEnabled,
   listConfiguredProviders,
 } from "../services/app-config-service";
+import { connectImportedOAuth } from "../services/oauth-import-service";
 import { parseConfigBody } from "../validations/app-config";
 import {
   withAudit,
@@ -936,33 +934,13 @@ export const appRoutes = () => {
         appConfigId: undefined,
       };
 
-      // A second import with a different OAuth client would overwrite the
-      // workspace's saved client and break the first connection's renewal:
-      // refuse before anything is written. The connection this call replaces
-      // (explicit, or the duplicate it would reconnect) may change the client.
-      if (
+      const importedClient =
         activeMethod.type === "credentials_import" &&
         !fields.privateKey &&
         fields.clientId &&
         fields.clientSecret
-      ) {
-        const replacing = body?.connectionId ? [body.connectionId] : [];
-        if (!body?.connectionId) {
-          const duplicate = findDuplicateConnection(
-            await listConnectionsByProvider({ workspaceId }, provider),
-            connectionOpts.label || extractLabel(metadata) || null,
-            metadata,
-          );
-          if (duplicate) replacing.push(duplicate.id);
-        }
-        await assertImportedClientCompatible(
-          { workspaceId },
-          provider,
-          fields.clientId,
-          fields.clientSecret,
-          replacing,
-        );
-      }
+          ? { id: fields.clientId, secret: fields.clientSecret }
+          : undefined;
 
       let connection: { id: string };
       // The freshly-CREATED connection (never a reconnect or a duplicate):
@@ -970,7 +948,17 @@ export const appRoutes = () => {
       // agent session changes on either path.
       let created: { id: string; label: string | null } | null = null;
 
-      if (body?.connectionId) {
+      if (importedClient) {
+        ({ connection, created } = await connectImportedOAuth(
+          { workspaceId },
+          provider,
+          credentials,
+          importedClient,
+          { ...connectionOpts, userId: auth.userId },
+          body?.connectionId,
+          () => getConnectionHooks().beforeCreate(auth.organizationId),
+        ));
+      } else if (body?.connectionId) {
         connection = await reconnectConnection(
           { workspaceId },
           body.connectionId,
@@ -1018,27 +1006,6 @@ export const appRoutes = () => {
           { workspaceId },
           provider,
           appDef.blocklist,
-        );
-      }
-
-      if (
-        activeMethod.type === "credentials_import" &&
-        !fields.privateKey &&
-        fields.clientId &&
-        fields.clientSecret
-      ) {
-        const savedConfig = await saveAppConfigWithoutDisconnect(
-          { workspaceId },
-          provider,
-          fields.clientId,
-          fields.clientSecret,
-        );
-        // This connection was imported alongside its own workspace config — record
-        // that provenance so config removal/refresh can find it.
-        await linkConnectionToAppConfig(
-          { workspaceId },
-          connection.id,
-          savedConfig.id,
         );
       }
 

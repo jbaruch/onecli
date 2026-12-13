@@ -11933,6 +11933,33 @@
       ]
     }
   },
+  "trakt": {
+    "read_all": {
+      "hosts": [
+        "api.trakt.tv"
+      ],
+      "paths": [
+        "/*"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "write_sync": {
+      "hosts": [
+        "api.trakt.tv"
+      ],
+      "paths": [
+        "/sync/*"
+      ],
+      "methods": [
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    }
+  },
   "trello": {
     "create_board": {
       "hosts": [

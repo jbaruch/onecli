@@ -375,6 +375,16 @@ pub fn record_resolver(provider: &str) -> Option<&'static dyn RecordResolver> {
     }
 }
 
+pub const CALENDAR_EVENT_BODY_LIMIT: usize = 1024 * 1024;
+
+pub fn calendar_event_update(provider: &str, method: &str, path: &str) -> bool {
+    provider == "google-calendar"
+        && matches!(method, "PUT" | "PATCH")
+        && path.split('?').next().is_some_and(|base| {
+            base.starts_with("/calendar/v3/calendars/") && base.contains("/events/")
+        })
+}
+
 /// Whether this request's card must read its body whole, up to the gateway's
 /// bulk cap, instead of its usual short peek: a list of records (a
 /// Salesforce sObject Collections write or Composite call: a card must never

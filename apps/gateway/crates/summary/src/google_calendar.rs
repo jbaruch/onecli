@@ -95,7 +95,11 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
             last_segment(base),
         )),
         "PUT" | "PATCH" => {
-            let parsed = req.body.and_then(parse_json);
+            let parsed = req
+                .body
+                .filter(|body| body.len() <= super::CALENDAR_EVENT_BODY_LIMIT)
+                .and_then(parse_json)
+                .filter(Value::is_object);
             // The policy engine treats `status: cancelled` as destructive; the
             // reviewer must see a cancellation, never an ordinary edit.
             let cancelling = parsed
@@ -105,6 +109,8 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
                 .is_some_and(|st| st.eq_ignore_ascii_case("cancelled"));
             let action = if cancelling {
                 "Cancel calendar event"
+            } else if parsed.is_none() {
+                "Possible calendar event cancellation"
             } else {
                 "Update calendar event"
             };
@@ -351,6 +357,25 @@ mod tests {
         );
         assert_eq!(s.action, "Cancel calendar event");
         assert_eq!(detail(&s, "Status"), Some("Cancelled"));
+    }
+
+    #[test]
+    fn cancellation_beyond_the_default_peek_is_visible() {
+        let bytes = format!(
+            r#"{{"description":"{}","status":"cancelled"}}"#,
+            "x".repeat(super::super::BODY_PEEK)
+        );
+        let path = format!("{EVENTS}/evt123");
+        assert_eq!(
+            summarize("PATCH", &path, Some(bytes.as_bytes())).action,
+            "Cancel calendar event"
+        );
+        for body in [None, Some(&bytes.as_bytes()[..super::super::BODY_PEEK])] {
+            assert_eq!(
+                summarize("PATCH", &path, body).action,
+                "Possible calendar event cancellation"
+            );
+        }
     }
 
     #[test]

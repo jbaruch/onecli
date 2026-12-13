@@ -2,7 +2,7 @@ import { generateCookie, setCookie } from "hono/cookie";
 import { parse as parseCookies } from "hono/utils/cookie";
 import type { Context } from "hono";
 import { resolveOrgAppCredentials } from "./resolve-org-credentials";
-import { saveAppConfigWithoutDisconnect } from "../services/app-config-service";
+import { connectImportedOAuth } from "../services/oauth-import-service";
 import { getApp } from "./registry";
 import {
   authorizeScopesFor,
@@ -18,7 +18,6 @@ import { setPartialGrantParams } from "./missing-permissions";
 import {
   createConnection,
   reconnectConnection,
-  linkConnectionToAppConfig,
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
@@ -440,7 +439,16 @@ export const orgConnect = async (
   // new shared service on to its vaults.
   let created: { id: string; label: string | null } | null = null;
 
-  if (connectionId) {
+  if (fields && !fields.privateKey && fields.clientId && fields.clientSecret) {
+    ({ connection, created } = await connectImportedOAuth(
+      { organizationId },
+      provider,
+      credentials,
+      { id: fields.clientId, secret: fields.clientSecret },
+      options,
+      connectionId,
+    ));
+  } else if (connectionId) {
     connection = await reconnectConnection(
       { organizationId },
       connectionId,
@@ -481,22 +489,6 @@ export const orgConnect = async (
 
   if (appDef?.blocklist?.length) {
     await initBlocklistDefaults({ organizationId }, provider, appDef.blocklist);
-  }
-
-  if (fields && !fields.privateKey && fields.clientId && fields.clientSecret) {
-    const savedConfig = await saveAppConfigWithoutDisconnect(
-      { organizationId },
-      provider,
-      fields.clientId,
-      fields.clientSecret,
-    );
-    // Imported alongside its own organization config: record that so config
-    // removal and refresh can find it (as the vault's credentials import does).
-    await linkConnectionToAppConfig(
-      { organizationId },
-      connection.id,
-      savedConfig.id,
-    );
   }
 
   // An organization's connection reaches every vault that has it, and that

@@ -1,36 +1,38 @@
-# Trakt through the v3.1.0 vault move: authorization rehearsal
+# Trakt authorization through the v3.1.0 vault move
 
-Run against the unmodified v3.1.0 planner (`vault-move/plan.ts`, `planOrganization`) with
-`trakt-vault-move-plan.test.ts.txt` copied in as `trakt-rehearsal.test.ts`
-(`pnpm --filter @onecli/api exec vitest run src/services/vault-move/trakt-rehearsal.test.ts`, Node 24.24.0).
-Inputs model what `vault-move/load.ts` produces after a Trakt import: the import links the connection to the
-workspace's OAuth config, and `load.ts` marks every connection of a workspace that has an app config as
-`tiedToWorkspace` (it cannot change vault). Agent `a` is a restricted tier (blocks `t1` writes, allows the rest of
-`t1`); agent `b` is trusted (allows `t1` and `t2`).
+The rehearsal uses the unmodified v3.1.0 planner. Each Trakt connection is tied to the workspace when its OAuth
+config lives there, as in `vault-move/load.ts`. Agent `a` blocks `write_sync` on `t1` and allows other `t1`
+requests. Agent `b` has broader grants. The fixture uses the persisted `connection` rule target and the Trakt
+catalog's `write_sync` tool.
 
-| Case                                    | Plan                           | Resulting permissions                                                                   |
-| --------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------- |
-| D. Identical grants, tied               | one vault, no merge, 0 changed | `t1 *` allow (identical to before)                                                      |
-| A. Distinct groups share `t1`, tied     | **merged**, 2 made ask         | `t1 sync:write` **block → allow+approval**, `t1 *` allow, `t2 *` allow → allow+approval |
-| B. Same, untied                         | merged, 2 made ask             | same as A (tying does not change the outcome here)                                      |
-| C. Disjoint connections per group, tied | **merged**, 3 made ask         | every row allow+approval, including `a`'s block                                         |
+| Grants               | Planner result               | Gateway decision for agent `a` after the move           |
+| -------------------- | ---------------------------- | ------------------------------------------------------- |
+| Shared `t1`, tied    | One merged vault, 2 new asks | `t1` sync write asks, `t1` read allows, `t2` write asks |
+| Shared `t1`, untied  | One merged vault, 2 new asks | Same decisions as the tied case                         |
+| Disjoint, tied       | One merged vault, 3 new asks | `t1` sync write and read ask, `t2` write asks           |
+| Identical `t1`, tied | One vault, 0 new asks        | `t1` sync write and read stay allowed                   |
 
-## Result
+The gateway regression assembles and evaluates the planner's recorded rows using the production policy engine.
+It verifies that a hard block on `POST /sync/history` becomes approval-required in the merged cases, and
+that the whole-connection approval for `t2` covers `POST /checkin` while leaving sibling `t3` alone.
+The merge weakens a hard block to a human decision. The v3.1.0 migration owns that behavior.
 
-Equivalence is proven only when the groups already hold identical grants (D). When distinct agent groups hold
-different grants on Trakt connections, the v3.1 move merges the workspace into one vault: nonshared rows become
-approval-required allows, and a restricted tier's **block becomes an approval-gated allow**. That is a real
-weakening of a hard block to a human gate (no silent access is gained, but the block is lost), and it is
-upstream behavior, not something this fork changes. It also applies to any provider once the workspace has an app
-config, so importing Trakt makes it reachable for every connection of that workspace.
+## Reproduce
+
+1. Copy `trakt-vault-move-plan.test.ts.txt` into a disposable v3.1.0 checkout as
+   `packages/api/src/services/vault-move/trakt-rehearsal.test.ts`.
+2. Set `TRAKT_REHEARSAL_FIXTURE` to the absolute path of `trakt-vault-move-fixture.json` in this checkout.
+   Run `pnpm --filter @onecli/api exec vitest run src/services/vault-move/trakt-rehearsal.test.ts`
+   in the v3.1.0 checkout. It compares the planner output with the committed fixture.
+3. Run `cargo test --manifest-path apps/gateway/Cargo.toml -p policy-engine trakt_vault_move_permissions`
+   in this checkout.
 
 ## Gate before the owner runs the move on the Mini
 
-1. Run `vault-move.mjs` as a dry run (no `--apply`) on the restored rehearsal copy first.
-2. Proceed only if the plan reports `permissionsMadeAsk: 0` for every workspace, or the owner accepts each listed
-   block-to-approval conversion in writing.
-3. Otherwise align the agent groups' grants (same rows for every agent that shares the workspace) before the move, and
-   re-run the dry run. Re-check the destructive-write and Trakt-injection rules after the move.
+1. Run `vault-move.mjs` as a dry run on the restored rehearsal copy.
+2. Proceed only if every workspace reports `permissionsMadeAsk: 0` or the owner accepts each listed conversion
+   in writing. Otherwise align the grants of the agent groups that share a workspace and rerun the dry run.
+3. Re-check destructive-write and Trakt injection rules after the move.
 
-Not covered: a database-backed run through `apply.ts` (no Docker/Postgres was available in this checkout) and live
-provider behavior.
+The regression covers planner output and gateway evaluation. A database-backed run through `apply.ts` and live
+provider requests remain outside this rehearsal.

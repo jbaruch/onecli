@@ -91,8 +91,9 @@ export const listConnections = async (scope: TenantScope) => {
 export const listConnectionsByProvider = async (
   scope: TenantScope,
   provider: string,
+  executor: Prisma.TransactionClient = db,
 ) => {
-  const rows = await db.appConnection.findMany({
+  const rows = await executor.appConnection.findMany({
     where: { deletedAt: null, ...scopeWhere(scope), provider },
     select: CONNECTION_SELECT,
     orderBy: { connectedAt: "desc" },

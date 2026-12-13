@@ -304,6 +304,24 @@ const BULK_BODY_PEEK: usize = 512 * 1024;
 /// own copy of them is freed before the wait.
 const FILE_UPLOAD_BODY_PEEK: usize = 10 * 1024 * 1024;
 
+fn approval_body_peek(app: Option<&str>, method: &str, path: &str, calendar_update: bool) -> usize {
+    match app {
+        _ if calendar_update => {
+            // An extra byte distinguishes a complete body at the cap from a prefix.
+            summary::CALENDAR_EVENT_BODY_LIMIT + 1
+        }
+        Some(app) if summary::may_upload_files(app, method, path) => FILE_UPLOAD_BODY_PEEK,
+        Some(app) if summary::reads_whole_body(app, method, path) => BULK_BODY_PEEK,
+        _ => summary::BODY_PEEK,
+    }
+}
+
+fn approval_summary_body(bytes: &[u8], calendar_update: bool, truncated: bool) -> Option<&[u8]> {
+    (!bytes.is_empty()
+        && (!calendar_update || (!truncated && bytes.len() <= summary::CALENDAR_EVENT_BODY_LIMIT)))
+        .then_some(bytes)
+}
+
 /// Maximum response body to buffer when checking if a 400 is auth-related.
 /// Auth error messages are small JSON; no need to scan large bodies.
 const AUTH_CHECK_BODY_LIMIT: usize = 8192;
@@ -870,15 +888,10 @@ async fn forward_request_metered(
             // A bulk change of the matched app (one request for a list of
             // records) is read whole, up to its own cap, so the card can show
             // every record it changes: a cut body is never summarized as one.
-            let peek_limit = match matched_app {
-                Some((app, _)) if summary::may_upload_files(app, method.as_str(), &path) => {
-                    FILE_UPLOAD_BODY_PEEK
-                }
-                Some((app, _)) if summary::reads_whole_body(app, method.as_str(), &path) => {
-                    BULK_BODY_PEEK
-                }
-                _ => summary::BODY_PEEK,
-            };
+            let app = matched_app.map(|(app, _)| app);
+            let calendar_update =
+                app.is_some_and(|app| summary::calendar_event_update(app, method.as_str(), &path));
+            let peek_limit = approval_body_peek(app, method.as_str(), &path, calendar_update);
             let (summary_bytes, fwd_body): (Cow<'_, [u8]>, reqwest::Body) = if let Some(ref buf) =
                 condition_buffer
             {
@@ -931,7 +944,11 @@ async fn forward_request_metered(
                 .headers
                 .get(hyper::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
-            let summary_body = (!summary_bytes.is_empty()).then_some(&*summary_bytes);
+            let summary_body = approval_summary_body(
+                &summary_bytes,
+                calendar_update,
+                condition_buffer.as_ref().is_some_and(|buf| buf.truncated),
+            );
             let mut approval_summary = summary::summarize_request(
                 summary_provider,
                 method.as_str(),
@@ -2255,6 +2272,38 @@ pub(crate) fn undelivered_response<S>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_approval_reads_past_the_default_peek_and_flags_cutoff() {
+        let provider = "google-calendar";
+        let method = "PATCH";
+        let path = "/calendar/v3/calendars/primary/events/event";
+        let calendar_update = summary::calendar_event_update(provider, method, path);
+        let limit = approval_body_peek(Some(provider), method, path, calendar_update);
+        let body = format!(
+            r#"{{"description":"{}","status":"cancelled"}}"#,
+            "x".repeat(summary::BODY_PEEK)
+        );
+        let bytes = &body.as_bytes()[..limit.min(body.len())];
+        let card = |body| summary::summarize_request(provider, method, path, None, body).action;
+        assert_eq!(
+            card(approval_summary_body(bytes, calendar_update, false)),
+            "Cancel calendar event"
+        );
+        assert_eq!(
+            card(approval_summary_body(
+                &bytes[..summary::BODY_PEEK],
+                calendar_update,
+                true
+            )),
+            "Possible calendar event cancellation"
+        );
+        let oversized = vec![b' '; limit];
+        assert_eq!(
+            card(approval_summary_body(&oversized, calendar_update, false)),
+            "Possible calendar event cancellation"
+        );
+    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 
