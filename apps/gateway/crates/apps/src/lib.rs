@@ -100,6 +100,8 @@ pub enum TokenBodyFormat {
     Form,
     /// `application/json` (required by Atlassian).
     Json,
+    /// Trakt JSON requires the registered redirect URI and a rotating response.
+    TraktJson,
 }
 
 /// How client credentials are sent during token refresh.
@@ -815,7 +817,53 @@ pub const POSTGRES_PROVIDER: &str = "postgres";
 /// RFC 2606 and can never resolve, so no HTTP request can ever reach it.
 pub const POSTGRES_POLICY_ZONE: &str = ".postgres.onecli.invalid";
 
+// Trakt's edge rejects bare HTTP clients on OAuth endpoints. Renewal owner:
+// OneCLI Trakt maintainer; check Chromium Stable monthly and verify refresh.
+// Keep aligned with packages/api/src/apps/trakt.ts.
+const TRAKT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+
+static TRAKT_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Fixed {
+        url: "https://api.trakt.tv/oauth/token",
+        alternates: &[],
+    },
+    requested_lifetimes: None,
+    client_id_env: "TRAKT_CLIENT_ID",
+    client_secret_env: "TRAKT_CLIENT_SECRET",
+    body_format: TokenBodyFormat::TraktJson,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
+
 static APP_PROVIDERS: &[AppProvider] = &[
+    AppProvider {
+        provider: "trakt",
+        display_name: "Trakt",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.trakt.tv"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&TRAKT_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[
+            CredentialHeader {
+                credential_field: "client_id",
+                header_name: "trakt-api-key",
+            },
+            CredentialHeader {
+                credential_field: "api_version",
+                header_name: "trakt-api-version",
+            },
+        ],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     AppProvider {
         provider: "salesforce",
         display_name: "Salesforce",
@@ -3613,8 +3661,9 @@ pub async fn refresh_access_token(
             .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
     };
 
+    let trakt = matches!(config.body_format, TokenBodyFormat::TraktJson);
     let mut client = reqwest::Client::builder();
-    if matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
+    if trakt || matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
     let mut req = client
@@ -3623,6 +3672,10 @@ pub async fn refresh_access_token(
         // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
         .header("accept", "application/json")
         .timeout(REFRESH_REQUEST_TIMEOUT);
+
+    if trakt {
+        req = req.header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT);
+    }
 
     if matches!(config.client_auth, ClientCredentialMethod::BasicAuth) {
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -3637,13 +3690,22 @@ pub async fn refresh_access_token(
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ]),
-        (TokenBodyFormat::Json, ClientCredentialMethod::Body) => {
+        (TokenBodyFormat::Json | TokenBodyFormat::TraktJson, ClientCredentialMethod::Body) => {
             let mut body = serde_json::json!({
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "refresh_token": refresh_token,
                 "grant_type": "refresh_token",
             });
+            if trakt {
+                let redirect_uri = creds["redirect_uri"]
+                    .as_str()
+                    .filter(|uri| !uri.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Trakt connection lacks its registered redirect URI")
+                    })?;
+                body["redirect_uri"] = redirect_uri.into();
+            }
             if let Some(lifetimes) = config.requested_lifetimes {
                 body["expires_in"] = lifetimes.access_secs.into();
                 body["refresh_token_expires_in"] = lifetimes.refresh_secs.into();
@@ -3654,6 +3716,9 @@ pub async fn refresh_access_token(
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ]),
+        (TokenBodyFormat::TraktJson, ClientCredentialMethod::BasicAuth) => {
+            anyhow::bail!("Trakt refresh requires body authentication");
+        }
         (TokenBodyFormat::Json, ClientCredentialMethod::BasicAuth) => {
             req.json(&serde_json::json!({
                 "refresh_token": refresh_token,
@@ -3662,7 +3727,8 @@ pub async fn refresh_access_token(
         }
     };
     let resp = req.send().await.map_err(|error| {
-        if matches!(config.endpoint, TokenEndpoint::Tenant(_))
+        if trakt
+            || matches!(config.endpoint, TokenEndpoint::Tenant(_))
             || config.requested_lifetimes.is_some()
         {
             anyhow::anyhow!("refresh request failed")
@@ -3676,7 +3742,10 @@ pub async fn refresh_access_token(
 
     // Expiring, rotating providers must not turn malformed or error replies
     // into a successful credential update. Never echo their response secrets.
-    if let Some(lifetimes) = config.requested_lifetimes {
+    if trakt || config.requested_lifetimes.is_some() {
+        let max_lifetime = config
+            .requested_lifetimes
+            .map(|lifetimes| lifetimes.access_secs);
         let invalid =
             || anyhow::anyhow!("token refresh returned an invalid rotating token response");
         if !status.is_success() {
@@ -3713,7 +3782,7 @@ pub async fn refresh_access_token(
             .filter(|value| !value.is_empty() && value.trim() == *value && *value != refresh_token)
             .ok_or_else(invalid)?;
         let lifetime = match body.get("expires_in") {
-            None => lifetimes.access_secs,
+            None => max_lifetime.ok_or_else(invalid)?,
             Some(value) => value
                 .as_i64()
                 .filter(|seconds| *seconds > 0)
@@ -3726,7 +3795,9 @@ pub async fn refresh_access_token(
         let expiry = i64::try_from(now)
             .ok()
             .and_then(|now| {
-                now.checked_add(config.trusted_lifetime(lifetime.min(lifetimes.access_secs)))
+                now.checked_add(
+                    config.trusted_lifetime(max_lifetime.map_or(lifetime, |cap| lifetime.min(cap))),
+                )
             })
             .ok_or_else(invalid)?;
         return Ok((access.to_string(), expiry, Some(rotated.to_string())));
@@ -8403,6 +8474,50 @@ Some("https://test.salesforce.com/services/oauth2/token")
             let error = local_zendesk_refresh(status, body).await.0.expect_err(body);
             assert_eq!(error.is::<CredentialRevoked>(), revoked, "{status}: {body}");
             assert!(!format!("{error:#}").contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn trakt_refresh_preserves_redirect_uri_and_requires_a_rotated_pair() {
+        let credentials = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback"});
+        for (body, succeeds) in [
+            (
+                r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
+                true,
+            ),
+            (r#"{"access_token":"fresh","expires_in":3600}"#, false),
+        ] {
+            let (url, seen) = stub_endpoint(200, body).await;
+            let config = RefreshConfig {
+                endpoint: TokenEndpoint::Fixed {
+                    url: Box::leak(url.into_boxed_str()),
+                    alternates: &[],
+                },
+                ..TRAKT_REFRESH
+            };
+            let missing = refresh_access_token(
+                &config,
+                "old",
+                Some("client"),
+                Some("secret"),
+                &serde_json::json!({}),
+            )
+            .await
+            .expect_err("missing redirect URI");
+            assert!(missing.to_string().contains("registered redirect URI"));
+            let result =
+                refresh_access_token(&config, "old", Some("client"), Some("secret"), &credentials)
+                    .await;
+            assert_eq!(result.is_ok(), succeeds);
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap(),
+                serde_json::json!({
+                    "client_id":"client", "client_secret":"secret", "grant_type":"refresh_token",
+                    "refresh_token":"old", "redirect_uri":"https://fixture.test/Exact/Callback",
+                }),
+            );
         }
     }
 
