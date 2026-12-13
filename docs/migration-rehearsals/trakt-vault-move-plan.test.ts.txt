@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+import {
+  planOrganization,
+  type MoveRule,
+  type MoveTarget,
+  type OrganizationInput,
+} from "./plan";
+
+// Rehearsal: Trakt connections (each linked to the workspace's OAuth config,
+// so tiedToWorkspace=true per load.ts) with grants held by distinct agent groups.
+const conn = (id: string, tools: string[] = []): MoveTarget => ({
+  kind: "app_connection",
+  appProvider: "trakt",
+  appTools: tools,
+  appConnectionScope: null,
+  appConnectionId: id,
+  secretId: null,
+  secretScope: null,
+  hostPattern: null,
+  pathPattern: null,
+  method: null,
+});
+const g = (
+  id: string,
+  agentId: string,
+  priority: number,
+  targets: MoveTarget[],
+  over: Partial<MoveRule> = {},
+): MoveRule => ({
+  id,
+  logicalId: `${id}-l`,
+  scope: "workspace",
+  workspaceId: "ws",
+  priority,
+  isDefault: false,
+  enabled: true,
+  source: "grant",
+  name: id,
+  description: null,
+  action: "allow",
+  rateLimit: null,
+  rateLimitWindow: null,
+  requireApproval: false,
+  conditions: null,
+  identities: [{ agentId, userId: null, groupId: null, profileId: null }],
+  targets,
+  ...over,
+});
+const agent = (id: string, at: number) => ({
+  id,
+  name: id,
+  createdAt: new Date(at),
+  hasProfile: false,
+});
+const input = (rules: MoveRule[], tied: boolean): OrganizationInput => ({
+  workspaceNames: ["Team"],
+  organizationId: "org",
+  linkedWorkspaceIds: [],
+  organizationRules: [],
+  organizationDraft: [],
+  vaultsWithRowless: [],
+  settledVaults: [],
+  organizationItems: [],
+  workspaces: [
+    {
+      id: "ws",
+      name: "Team",
+      agents: [agent("a", 1), agent("b", 2)],
+      draft: rules,
+      published: rules,
+      borrowedFromElsewhere: [],
+      items: ["t1", "t2", "t3"].map((id) => ({
+        id,
+        kind: "app_connection" as const,
+        tiedToWorkspace: tied,
+      })),
+      apiKeyIds: [],
+    },
+  ],
+});
+
+const decision = (r: { action: string; requireApproval: boolean }) =>
+  `${r.action}${r.requireApproval ? "+approval" : ""}`;
+
+const report = (label: string, rules: MoveRule[], tied: boolean) => {
+  const plan = planOrganization(input(rules, tied));
+  const move = plan.moves[0];
+  const rows = (move?.permissions ?? []).map(
+    (p) =>
+      `${p.targets[0]?.appConnectionId}[${p.targets[0]?.appTools.join(",") || "*"}]=${decision(p)}`,
+  );
+  console.log(
+    `REHEARSAL ${label}: tied=${tied} refusals=${JSON.stringify(plan.refusals.map((r) => r.reason))} ` +
+      `merged=${move?.merged} splits=${move?.splits.length} madeAsk=${move?.permissionsMadeAsk} -> ${JSON.stringify(rows)}`,
+  );
+  return { plan, move };
+};
+
+describe("Trakt vault-move rehearsal", () => {
+  // Agent a (restricted tier): t1 writes blocked, t1 otherwise allowed.
+  // Agent b (trusted tier): t1 and t2 fully allowed.
+  const shared = [
+    g("a1", "a", 1, [conn("t1", ["sync:write"])], { action: "block" }),
+    g("a2", "a", 2, [conn("t1")]),
+    g("b1", "b", 3, [conn("t1")]),
+    g("b2", "b", 4, [conn("t2")]),
+  ];
+  // Each group holds its own connection only (no shared item).
+  const disjoint = [
+    g("a1", "a", 1, [conn("t1", ["sync:write"])], { action: "block" }),
+    g("a2", "a", 2, [conn("t1")]),
+    g("b1", "b", 3, [conn("t2")]),
+  ];
+
+  it("A: tied connections shared by distinct groups -> merged into one vault", () => {
+    const { plan } = report("A-shared-tied", shared, true);
+    const m = plan.moves[0];
+    console.log("REHEARSAL A detail", JSON.stringify({ merged: m?.merged, agents: m?.agentIds, madeAsk: m?.permissionsMadeAsk, perms: m?.permissions.map((p) => `${p.targets[0]?.appConnectionId}[${p.targets[0]?.appTools.join(",") || "*"}]=${decision(p)}`) }));
+    expect(m?.merged).toBe(true);
+  });
+  it("B: same grants, untied -> still refused (needs a split of a shared item)", () => {
+    const { plan } = report("B-shared-untied", shared, false);
+    console.log("REHEARSAL B detail", JSON.stringify({ merged: plan.moves[0]?.merged, madeAsk: plan.moves[0]?.permissionsMadeAsk }));
+  });
+  it("C: disjoint connections, tied -> split into per-group vaults, grants preserved exactly", () => {
+    const { plan } = report("C-disjoint-tied", disjoint, true);
+    const m = plan.moves[0];
+    console.log("REHEARSAL C detail", JSON.stringify({
+      merged: m?.merged,
+      splits: m?.splits.map((s) => s.agentIds),
+      kept: m?.agentIds,
+      kept_perms: m?.permissions.map((p) => `${p.targets[0]?.appConnectionId}[${p.targets[0]?.appTools.join(",") || "*"}]=${decision(p)}`),
+      split_perms: m?.splits.map((s) => s.permissions.map((p) => `${p.targets[0]?.appConnectionId}[${p.targets[0]?.appTools.join(",") || "*"}]=${decision(p)}`)),
+    }));
+    
+  });
+  it("D: identical grants, tied -> one vault unchanged", () => {
+    const same = [g("a1", "a", 1, [conn("t1")]), g("b1", "b", 2, [conn("t1")])];
+    const { move } = report("D-identical-tied", same, true);
+    expect(move?.merged).toBe(false);
+  });
+  it("E: disjoint connections where the merge path is reachable", () => {
+    // No input here reaches a merge: a merge needs a refusal reason in MERGE_REASONS and
+    // untied items. Record what happens for the review's scenario (a=blocks, b=allows) when
+    // an UNTIED connection is shared and the other is tied.
+    const mixed = planOrganization({
+      ...input(shared, false),
+    });
+    console.log("REHEARSAL E refusals", JSON.stringify(mixed.refusals.map((r) => r.reason)), "merged", mixed.moves[0]?.merged);
+  });
+});

@@ -66,6 +66,7 @@ import {
   upsertAppConfig,
   deleteAppConfig,
   saveAppConfigWithoutDisconnect,
+  assertImportedClientCompatible,
   toggleAppConfigEnabled,
   listConfiguredProviders,
 } from "../services/app-config-service";
@@ -934,6 +935,34 @@ export const appRoutes = () => {
         ...connectionOpts,
         appConfigId: undefined,
       };
+
+      // A second import with a different OAuth client would overwrite the
+      // workspace's saved client and break the first connection's renewal:
+      // refuse before anything is written. The connection this call replaces
+      // (explicit, or the duplicate it would reconnect) may change the client.
+      if (
+        activeMethod.type === "credentials_import" &&
+        !fields.privateKey &&
+        fields.clientId &&
+        fields.clientSecret
+      ) {
+        const replacing = body?.connectionId ? [body.connectionId] : [];
+        if (!body?.connectionId) {
+          const duplicate = findDuplicateConnection(
+            await listConnectionsByProvider({ workspaceId }, provider),
+            connectionOpts.label || extractLabel(metadata) || null,
+            metadata,
+          );
+          if (duplicate) replacing.push(duplicate.id);
+        }
+        await assertImportedClientCompatible(
+          { workspaceId },
+          provider,
+          fields.clientId,
+          fields.clientSecret,
+          replacing,
+        );
+      }
 
       let connection: { id: string };
       // The freshly-CREATED connection (never a reconnect or a duplicate):

@@ -16,3 +16,15 @@ After native renewal, the old bridge's refresh token is stale. Restoring an old 
 ## Maintaining the HTTP identity
 
 Trakt's edge rejects a bare HTTP-client user agent on its OAuth endpoint. The API import and gateway refresh use matching `TRAKT_USER_AGENT` constants in `packages/api/src/apps/trakt.ts` and `apps/gateway/crates/apps/src/lib.rs`. The Trakt integration maintainer checks [Chromium Stable](https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=1) monthly, updates both values together and verifies an actual refresh. Only Trakt receives the user-agent override. Trakt OAuth refresh requests refuse redirects to keep client credentials and rotating refresh tokens on the configured endpoint.
+
+## One OAuth client per workspace
+
+A vault stores one Trakt OAuth client, and each connection's refresh token is bound to the client that minted it. Importing a second account with a different client ID or secret is refused (409, `oauth_client_conflict`) while another live connection depends on the saved client, so it can never overwrite it and break that connection's renewal. Reconnecting the only dependent connection may change the client. To use two Trakt applications, use separate vaults, or import the second account with the same application's client.
+
+## Gmail cancellation marker
+
+The fork's opaque Gmail cancellation trace marker was dropped with the Gmail tracing patches. Diagnostic equivalents are the Calendar approval card (now `Cancel calendar event` with its `Status`), the policy decision recorded for destructive writes, and upstream's response-status and typed send/timeout errors. No marker was restored.
+
+## Migration
+
+See `docs/migration-rehearsals/trakt-vault-move.md` for the v3.1 vault-move authorization rehearsal and the pre-move gate.

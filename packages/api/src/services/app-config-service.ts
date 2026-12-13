@@ -397,6 +397,54 @@ const removeLegacyMemberRows = async (scope: TenantScope, key: string) => {
   await db.appConfig.deleteMany({ where });
 };
 
+/**
+ * One OAuth client row exists per workspace and provider, and a connection's
+ * refresh token is bound to the client that minted it. Importing a connection
+ * with a DIFFERENT client while another connection still depends on the saved
+ * one would overwrite that client and break the other connection's next
+ * refresh, so refuse with an actionable error instead. `replacingConnectionId`
+ * (the connection being reconnected) is allowed to change the client when it
+ * is the only dependent.
+ */
+export const assertImportedClientCompatible = async (
+  scope: TenantScope,
+  provider: string,
+  clientId: string,
+  clientSecret: string,
+  replacingConnectionIds: string[] = [],
+) => {
+  const key = configKeyFor(provider);
+  const existing = await getAppConfigCredentials(scope, key);
+  if (!existing) return;
+  if (
+    existing.fields.clientId === clientId &&
+    existing.fields.clientSecret === clientSecret
+  ) {
+    return;
+  }
+  const dependents = await db.appConnection.findMany({
+    where: {
+      ...scopeWhere(scope),
+      appConfigId: existing.appConfigId,
+      deletedAt: null,
+      id: { notIn: replacingConnectionIds },
+    },
+    select: { id: true },
+  });
+  if (dependents.length === 0) return;
+  throw new ServiceError(
+    "CONFLICT",
+    `Another ${provider} connection in this vault already uses a different OAuth client. Importing this one would overwrite it and break that connection's token renewal. Import it with the same client ID and secret, or disconnect the existing connection first.`,
+    [
+      {
+        field: "clientId",
+        issue: "oauth_client_conflict",
+        message: "A different OAuth client is already in use",
+      },
+    ],
+  );
+};
+
 export const saveAppConfigWithoutDisconnect = async (
   scope: TenantScope,
   provider: string,
