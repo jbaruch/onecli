@@ -228,6 +228,7 @@ export const reconnectConnection = async (
   connectionId: string,
   credentials: Record<string, unknown>,
   options?: {
+    expectedProvider?: string;
     scopes?: string[];
     metadata?: Record<string, unknown>;
     label?: string;
@@ -250,7 +251,11 @@ export const reconnectConnection = async (
     },
   });
 
-  if (!existing) {
+  if (
+    !existing ||
+    (options?.expectedProvider !== undefined &&
+      existing.provider !== options.expectedProvider)
+  ) {
     throw new ServiceError("NOT_FOUND", "Connection not found");
   }
   const owner = await scopedOwner(

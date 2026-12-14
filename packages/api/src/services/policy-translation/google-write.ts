@@ -46,12 +46,14 @@ export function classifyGoogleWrite(
   path: string,
   body: string | undefined | null,
 ): GoogleWriteKind {
+  const queryStart = path.indexOf("?");
+  const pathname = queryStart < 0 ? path : path.slice(0, queryStart);
   if (
     method === "DELETE" ||
-    (provider === "gmail" && path.split("?")[0]?.endsWith("/trash"))
+    (provider === "gmail" && pathname.endsWith("/trash"))
   )
     return "destructive";
-  const query = path.split("?")[1];
+  const query = queryStart < 0 ? "" : path.slice(queryStart + 1);
   if (
     query &&
     query.split("&").some((part) => !safeOptions.has(part.split("=")[0] ?? ""))

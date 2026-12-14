@@ -75,6 +75,21 @@ beforeEach(() => {
   store.existingMetadata = null;
 });
 
+describe("reconnect provider binding", () => {
+  it("returns not found for a connection belonging to a different provider", async () => {
+    store.existingProvider = "trakt";
+    await expect(
+      reconnectConnection(
+        { workspaceId: "p-1" },
+        "conn-1",
+        { token: "fresh" },
+        { expectedProvider: "other-provider" },
+      ),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(store.updateData).toBeNull();
+  });
+});
+
 describe("reconnect label: renames survive, identities follow the account", () => {
   it("signing into a DIFFERENT account replaces a provider-derived label", async () => {
     store.existingLabel = "alice@corp.test";
@@ -83,7 +98,7 @@ describe("reconnect label: renames survive, identities follow the account", () =
       { workspaceId: "p-1" },
       "conn-1",
       { t: 1 },
-      { metadata: { email: "bob@corp.test" } },
+      { expectedProvider: "prov", metadata: { email: "bob@corp.test" } },
     );
     expect(store.updateData).toHaveProperty("label", "bob@corp.test");
   });

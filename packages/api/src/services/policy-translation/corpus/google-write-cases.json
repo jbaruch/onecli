@@ -340,6 +340,26 @@
     "destructive": "delete_event"
   },
   {
+    "name": "calendar transport value with a literal question mark",
+    "provider": "google-calendar",
+    "method": "PATCH",
+    "path": "/calendar/v3/calendars/primary/events/event-id?quotaUser=fixture?value&fields=id",
+    "body": "{}",
+    "kind": "ordinary",
+    "ordinary": "update_event",
+    "destructive": "delete_event"
+  },
+  {
+    "name": "calendar unknown option after a transport value with a literal question mark",
+    "provider": "google-calendar",
+    "method": "PATCH",
+    "path": "/calendar/v3/calendars/primary/events/event-id?quotaUser=fixture?value&unsupportedOption=1",
+    "body": "{}",
+    "kind": "destructive",
+    "ordinary": "update_event",
+    "destructive": "delete_event"
+  },
+  {
     "name": "calendar unknown URL body field",
     "provider": "google-calendar",
     "method": "PATCH",

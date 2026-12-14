@@ -362,7 +362,12 @@ export const tryHandleOrgCallback = async (
             { organizationId },
             reconnectId,
             credentials,
-            { scopes, metadata, appConfigId: resolved.appConfigId },
+            {
+              expectedProvider: provider,
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+            },
           )
         : await createConnection({ organizationId }, provider, credentials, {
             scopes,
@@ -453,7 +458,7 @@ export const orgConnect = async (
       { organizationId },
       connectionId,
       credentials,
-      connectOpts,
+      { ...connectOpts, expectedProvider: provider },
     );
   } else {
     const existing = await listConnectionsByProvider(

@@ -40,7 +40,7 @@ pub(super) fn classify_google_write(
         "maxAttendees",
         "alwaysIncludeEmail",
     ];
-    if path.split('?').nth(1).is_some_and(|query| {
+    if path.split_once('?').is_some_and(|(_, query)| {
         !query.is_empty()
             && query
                 .split('&')

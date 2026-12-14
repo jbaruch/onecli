@@ -722,6 +722,7 @@ export const appRoutes = () => {
           reconnectId,
           credentials,
           {
+            expectedProvider: provider,
             scopes,
             metadata,
             appConfigId: resolved.appConfigId,
@@ -963,7 +964,7 @@ export const appRoutes = () => {
           { workspaceId },
           body.connectionId,
           credentials,
-          workspaceConnectionOpts,
+          { ...workspaceConnectionOpts, expectedProvider: provider },
         );
       } else {
         const existing = await listConnectionsByProvider(
