@@ -3666,9 +3666,9 @@ pub async fn refresh_access_token(
     if trakt || matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
+    let client = client.build()?;
     let mut req = client
-        .build()?
-        .post(token_url)
+        .post(&token_url)
         // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
         .header("accept", "application/json")
         .timeout(REFRESH_REQUEST_TIMEOUT);
@@ -3683,6 +3683,7 @@ pub async fn refresh_access_token(
         req = req.header("authorization", format!("Basic {encoded}"));
     }
 
+    let mut trakt_account = None;
     let req = match (&config.body_format, &config.client_auth) {
         (TokenBodyFormat::Form, ClientCredentialMethod::Body) => req.form(&[
             ("client_id", client_id.as_str()),
@@ -3704,6 +3705,11 @@ pub async fn refresh_access_token(
                     .ok_or_else(|| {
                         anyhow::anyhow!("Trakt connection lacks its registered redirect URI")
                     })?;
+                let uuid = creds["trakt_user_uuid"]
+                    .as_str()
+                    .filter(|uuid| !uuid.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Trakt account identity missing; reconnect"))?;
+                trakt_account = Some(uuid);
                 body["redirect_uri"] = redirect_uri.into();
             }
             if let Some(lifetimes) = config.requested_lifetimes {
@@ -3800,6 +3806,29 @@ pub async fn refresh_access_token(
                 )
             })
             .ok_or_else(invalid)?;
+        if let Some(expected) = trakt_account {
+            // The imported refresh token may belong to a different account
+            // under the same client. Never release that bearer to the proxy.
+            let settings = reqwest::Url::parse(&token_url)?.join("/users/settings")?;
+            let failed = || anyhow::anyhow!("Trakt account verification failed; reconnect");
+            let profile = client
+                .get(settings)
+                .bearer_auth(access)
+                .header("trakt-api-key", &client_id)
+                .header("trakt-api-version", "2")
+                .header("content-type", "application/json")
+                .header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT)
+                .timeout(REFRESH_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(|_| failed())?;
+            if !profile.status().is_success()
+                || token_endpoint_body(profile).await["user"]["ids"]["uuid"].as_str()
+                    != Some(expected)
+            {
+                return Err(failed());
+            }
+        }
         return Ok((access.to_string(), expiry, Some(rotated.to_string())));
     }
 
@@ -8479,15 +8508,31 @@ Some("https://test.salesforce.com/services/oauth2/token")
 
     #[tokio::test]
     async fn trakt_refresh_preserves_redirect_uri_and_requires_a_rotated_pair() {
-        let credentials = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback"});
-        for (body, succeeds) in [
+        let credentials = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback","trakt_user_uuid":"account-a"});
+        let pair = r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#;
+        let matching = r#"{"user":{"ids":{"uuid":"account-a"}}}"#;
+        for (body, status, profile, succeeds) in [
+            (pair, 200, matching, true),
+            (pair, 200, r#"{"user":{"ids":{"uuid":"account-b"}}}"#, false),
+            (pair, 200, "{}", false),
+            (pair, 401, matching, false),
             (
-                r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
-                true,
+                r#"{"access_token":"fresh","expires_in":3600}"#,
+                200,
+                matching,
+                false,
             ),
-            (r#"{"access_token":"fresh","expires_in":3600}"#, false),
         ] {
-            let (url, seen) = stub_endpoint(200, body).await;
+            let (url, seen) = stub_endpoint_answering(move |head| {
+                if head.starts_with("GET /users/settings ") {
+                    assert!(head.contains("authorization: Bearer fresh"));
+                    assert!(head.contains("trakt-api-key: client"));
+                    (status, "application/json", profile)
+                } else {
+                    (200, "application/json", body)
+                }
+            })
+            .await;
             let config = RefreshConfig {
                 endpoint: TokenEndpoint::Fixed {
                     url: Box::leak(url.into_boxed_str()),
@@ -8505,12 +8550,18 @@ Some("https://test.salesforce.com/services/oauth2/token")
             .await
             .expect_err("missing redirect URI");
             assert!(missing.to_string().contains("registered redirect URI"));
+            let unbound = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback"});
+            assert!(
+                refresh_access_token(&config, "old", Some("client"), Some("secret"), &unbound)
+                    .await
+                    .is_err()
+            );
             let result =
                 refresh_access_token(&config, "old", Some("client"), Some("secret"), &credentials)
                     .await;
             assert_eq!(result.is_ok(), succeeds);
             let requests = seen.lock().unwrap();
-            assert_eq!(requests.len(), 1);
+            assert_eq!(requests.len(), if body == pair { 2 } else { 1 });
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap(),
                 serde_json::json!({

@@ -9,8 +9,8 @@
 //! Registered as the `"gmail"` summarizer in [`super::summarizer`].
 
 use super::{
-    last_segment, mime, parse_json, path_segment_before, ApprovalSummary, RequestSummarizer,
-    SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
+    last_segment, mime, path_segment_before, ApprovalSummary, RequestSummarizer, SummaryKind,
+    SummaryRequest, MAX_SNIPPET_LEN,
 };
 
 pub(super) struct Gmail;
@@ -63,17 +63,45 @@ impl RequestSummarizer for Gmail {
             }
             return Some(s);
         }
-        if m == "POST" && base.ends_with("/modify") {
-            let mut s = ApprovalSummary::new("Modify message labels");
-            if let Some(id) = path_segment_before(base, "/modify") {
-                s.push("Message", id);
-            }
-            if let Some(v) = req.body.and_then(parse_json) {
-                if let Some(add) = string_array(&v, "addLabelIds") {
-                    s.push("Add labels", add);
+        if m == "POST" && is_label_change(base) {
+            let change = req
+                .body
+                .filter(|b| {
+                    b.len() <= super::GOOGLE_WRITE_BODY_LIMIT
+                        && b.trim_ascii_start().starts_with(b"{")
+                })
+                .and_then(|body| serde_json::from_slice::<LabelChange>(body).ok());
+            let mut s = ApprovalSummary::new(match &change {
+                None => "Possible move to trash",
+                Some(change)
+                    if change
+                        .add
+                        .iter()
+                        .any(|label| label.eq_ignore_ascii_case("TRASH")) =>
+                {
+                    "Move to trash"
                 }
-                if let Some(rm) = string_array(&v, "removeLabelIds") {
-                    s.push("Remove labels", rm);
+                Some(_) => "Modify message labels",
+            });
+            if let Some(id) = path_segment_before(base, "/modify") {
+                s.push(
+                    if base.contains("/threads/") {
+                        "Thread"
+                    } else {
+                        "Message"
+                    },
+                    id,
+                );
+            }
+            if let Some(change) = change {
+                if base.ends_with("/batchModify") {
+                    s.push("Messages", change.ids.len().to_string());
+                }
+                if !change.add.is_empty() {
+                    s.push("Add labels", change.add.join(", "));
+                }
+                if !change.remove.is_empty() {
+                    s.push("Remove labels", change.remove.join(", "));
                 }
             }
             return Some(s);
@@ -241,16 +269,18 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Join the string elements of a JSON array field into a comma list, or `None`
-/// when absent/empty. Used for Gmail's `addLabelIds` / `removeLabelIds`.
-fn string_array(v: &serde_json::Value, key: &str) -> Option<String> {
-    let items: Vec<&str> = v
-        .get(key)?
-        .as_array()?
-        .iter()
-        .filter_map(|x| x.as_str())
-        .collect();
-    (!items.is_empty()).then(|| items.join(", "))
+pub(super) fn is_label_change(base: &str) -> bool {
+    base.ends_with("/modify") || base.ends_with("/batchModify")
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LabelChange {
+    #[serde(rename = "addLabelIds", alias = "add_label_ids")]
+    add: Vec<String>,
+    #[serde(rename = "removeLabelIds", alias = "remove_label_ids")]
+    remove: Vec<String>,
+    ids: Vec<String>,
 }
 
 #[cfg(test)]
@@ -391,6 +421,26 @@ iVBORw0KGgoAAAANSUhEUg==\r\n\
         );
         assert_eq!(s.action, "Read email");
         assert_eq!(detail(&s, "Message"), Some("18abc"));
+    }
+
+    #[test]
+    fn trash_is_visible_even_when_label_details_are_clipped_or_ambiguous() {
+        let path = "/gmail/v1/users/me/messages/42/modify";
+        for body in [
+            None,
+            Some(&br#"{"addLabelIds":["TRASH"],"addLabelIds":[]}"#[..]),
+            Some(b"{"),
+        ] {
+            assert_eq!(
+                summarize("POST", path, body).action,
+                "Possible move to trash"
+            );
+        }
+        let body = format!(r#"{{"add_label_ids":["{}","trash"]}}"#, "x".repeat(1024));
+        assert_eq!(
+            summarize("POST", path, Some(body.as_bytes())).action,
+            "Move to trash"
+        );
     }
 
     #[test]

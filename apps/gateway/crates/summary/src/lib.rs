@@ -375,7 +375,15 @@ pub fn record_resolver(provider: &str) -> Option<&'static dyn RecordResolver> {
     }
 }
 
-pub const CALENDAR_EVENT_BODY_LIMIT: usize = 1024 * 1024;
+pub const GOOGLE_WRITE_BODY_LIMIT: usize = 1024 * 1024;
+pub const CALENDAR_EVENT_BODY_LIMIT: usize = GOOGLE_WRITE_BODY_LIMIT;
+
+pub fn google_write_needs_full_body(provider: &str, method: &str, path: &str) -> bool {
+    calendar_event_update(provider, method, path)
+        || (provider == "gmail"
+            && method == "POST"
+            && gmail::is_label_change(path.split('?').next().unwrap_or_default()))
+}
 
 pub fn calendar_event_update(provider: &str, method: &str, path: &str) -> bool {
     provider == "google-calendar"

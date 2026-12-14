@@ -19,7 +19,7 @@ describe("Trakt credential import", () => {
   it("validates with a read-only request and preserves the rotating token for the gateway", async () => {
     const fetch = vi.fn().mockResolvedValue(
       Response.json({
-        user: { username: "fixture-user" },
+        user: { username: "fixture-user", ids: { uuid: "account-a" } },
         account: { token: "ignored" },
       }),
     );
@@ -39,6 +39,7 @@ describe("Trakt credential import", () => {
     });
     expect(result).toEqual({
       credentials: {
+        trakt_user_uuid: "account-a",
         access_token: "fixture-access",
         refresh_token: "fixture-refresh",
         token_type: "Bearer",
@@ -104,15 +105,19 @@ describe("Trakt credential import", () => {
     },
   );
 
-  it.each([null, {}, { user: {} }, { user: { username: 1 } }])(
-    "requires an actual account identity",
-    async (profile) => {
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(profile)));
-      await expect(method.exchangeCredentials(fields)).rejects.toThrow(
-        "no usable account identity",
-      );
-    },
-  );
+  it.each([
+    null,
+    {},
+    { user: {} },
+    { user: { username: "name" } },
+    { user: { username: "name", ids: { uuid: " " } } },
+    { user: { username: 1 } },
+  ])("requires an actual account identity", async (profile) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(profile)));
+    await expect(method.exchangeCredentials(fields)).rejects.toThrow(
+      "no usable account identity",
+    );
+  });
 
   it("reports malformed JSON without exposing its body", async () => {
     vi.stubGlobal(

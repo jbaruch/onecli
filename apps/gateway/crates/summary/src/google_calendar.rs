@@ -59,6 +59,21 @@ impl RequestSummarizer for GoogleCalendar {
 
 // ── Resources ────────────────────────────────────────────────────────────────
 
+// A named serde field rejects repeated keys (including escaped spellings)
+// before the JSON object can collapse a cancellation into a confirmation.
+#[derive(serde::Deserialize)]
+struct EventUpdate {
+    #[serde(default, deserialize_with = "explicit_status")]
+    status: Option<Value>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+// Preserve explicit null as an unrecognized status.
+fn explicit_status<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    serde::Deserialize::deserialize(de).map(Some)
+}
+
 fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
     // Action sub-paths win over the bare collection / item.
     if base.ends_with("/events/watch") {
@@ -98,14 +113,18 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
             let parsed = req
                 .body
                 .filter(|body| body.len() <= super::CALENDAR_EVENT_BODY_LIMIT)
-                .and_then(parse_json)
-                .filter(Value::is_object);
+                .and_then(|body| serde_json::from_slice::<EventUpdate>(body).ok())
+                .filter(|event| {
+                    !event
+                        .fields
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case("status"))
+                });
             // The policy engine treats `status: cancelled` as destructive; the
             // reviewer must see a cancellation, never an ordinary edit.
             let cancelling = parsed
                 .as_ref()
-                .and_then(|v| v.get("status"))
-                .and_then(|x| x.as_str())
+                .and_then(|event| event.status.as_ref()?.as_str())
                 .is_some_and(|st| st.eq_ignore_ascii_case("cancelled"));
             let action = if cancelling {
                 "Cancel calendar event"
@@ -118,11 +137,11 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
                 id_summary(action, "Event", last_segment(base)).with_kind(SummaryKind::Event);
             // Any explicit status is shown: the policy engine escalates every
             // value other than confirmed/tentative, so the card must too.
-            if let Some(st) = parsed.as_ref().and_then(|v| v.get("status")) {
-                s.push("Status", st.as_str().unwrap_or("(unrecognized)"));
-            }
-            if let Some(v) = parsed {
-                extract_event_fields(&mut s, &v);
+            if let Some(event) = parsed {
+                if let Some(status) = event.status {
+                    s.push("Status", status.as_str().unwrap_or("(unrecognized)"));
+                }
+                extract_event_fields(&mut s, &Value::Object(event.fields));
             }
             Some(s)
         }
@@ -357,6 +376,21 @@ mod tests {
         );
         assert_eq!(s.action, "Cancel calendar event");
         assert_eq!(detail(&s, "Status"), Some("Cancelled"));
+    }
+
+    #[test]
+    fn ambiguous_status_never_shows_a_confirmed_update() {
+        for method in ["PUT", "PATCH"] {
+            for body in [
+                r#"{"status":"cancelled","status":"confirmed"}"#,
+                r#"{"st\u0061tus":"cancelled","status":"confirmed"}"#,
+                r#"{"Status":"cancelled","status":"confirmed"}"#,
+            ] {
+                let card = summarize(method, &format!("{EVENTS}/evt"), Some(body.as_bytes()));
+                assert_eq!(card.action, "Possible calendar event cancellation");
+                assert_eq!(detail(&card, "Status"), None);
+            }
+        }
     }
 
     #[test]

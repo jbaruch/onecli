@@ -125,7 +125,14 @@ export const trakt: AppDefinition = {
         !("username" in profile.user) ||
         typeof profile.user.username !== "string" ||
         !profile.user.username ||
-        profile.user.username.length > 200
+        profile.user.username.length > 200 ||
+        !("ids" in profile.user) ||
+        !profile.user.ids ||
+        typeof profile.user.ids !== "object" ||
+        !("uuid" in profile.user.ids) ||
+        typeof profile.user.ids.uuid !== "string" ||
+        !profile.user.ids.uuid.trim() ||
+        profile.user.ids.uuid.length > 200
       ) {
         throw new Error(
           "Trakt returned no usable account identity; reconnect later.",
@@ -133,6 +140,8 @@ export const trakt: AppDefinition = {
       }
       return {
         credentials: {
+          // Bind renewal to the account validated above, even after a rename.
+          trakt_user_uuid: profile.user.ids.uuid,
           access_token: accessToken,
           refresh_token: refreshToken,
           token_type: "Bearer",

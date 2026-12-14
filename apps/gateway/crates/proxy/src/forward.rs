@@ -304,11 +304,11 @@ const BULK_BODY_PEEK: usize = 512 * 1024;
 /// own copy of them is freed before the wait.
 const FILE_UPLOAD_BODY_PEEK: usize = 10 * 1024 * 1024;
 
-fn approval_body_peek(app: Option<&str>, method: &str, path: &str, calendar_update: bool) -> usize {
+fn approval_body_peek(app: Option<&str>, method: &str, path: &str, google_write: bool) -> usize {
     match app {
-        _ if calendar_update => {
+        _ if google_write => {
             // An extra byte distinguishes a complete body at the cap from a prefix.
-            summary::CALENDAR_EVENT_BODY_LIMIT + 1
+            summary::GOOGLE_WRITE_BODY_LIMIT + 1
         }
         Some(app) if summary::may_upload_files(app, method, path) => FILE_UPLOAD_BODY_PEEK,
         Some(app) if summary::reads_whole_body(app, method, path) => BULK_BODY_PEEK,
@@ -316,9 +316,9 @@ fn approval_body_peek(app: Option<&str>, method: &str, path: &str, calendar_upda
     }
 }
 
-fn approval_summary_body(bytes: &[u8], calendar_update: bool, truncated: bool) -> Option<&[u8]> {
+fn approval_summary_body(bytes: &[u8], google_write: bool, truncated: bool) -> Option<&[u8]> {
     (!bytes.is_empty()
-        && (!calendar_update || (!truncated && bytes.len() <= summary::CALENDAR_EVENT_BODY_LIMIT)))
+        && (!google_write || (!truncated && bytes.len() <= summary::GOOGLE_WRITE_BODY_LIMIT)))
         .then_some(bytes)
 }
 
@@ -889,9 +889,10 @@ async fn forward_request_metered(
             // records) is read whole, up to its own cap, so the card can show
             // every record it changes: a cut body is never summarized as one.
             let app = matched_app.map(|(app, _)| app);
-            let calendar_update =
-                app.is_some_and(|app| summary::calendar_event_update(app, method.as_str(), &path));
-            let peek_limit = approval_body_peek(app, method.as_str(), &path, calendar_update);
+            let google_write = app.is_some_and(|app| {
+                summary::google_write_needs_full_body(app, method.as_str(), &path)
+            });
+            let peek_limit = approval_body_peek(app, method.as_str(), &path, google_write);
             let (summary_bytes, fwd_body): (Cow<'_, [u8]>, reqwest::Body) = if let Some(ref buf) =
                 condition_buffer
             {
@@ -946,7 +947,7 @@ async fn forward_request_metered(
                 .and_then(|v| v.to_str().ok());
             let summary_body = approval_summary_body(
                 &summary_bytes,
-                calendar_update,
+                google_write,
                 condition_buffer.as_ref().is_some_and(|buf| buf.truncated),
             );
             let mut approval_summary = summary::summarize_request(
@@ -2274,12 +2275,49 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn gmail_approval_reads_late_trash_and_warns_on_incomplete_bodies() {
+        for path in [
+            "/gmail/v1/users/me/messages/id/modify?fields=id",
+            "/gmail/v1/users/me/threads/id/modify",
+            "/gmail/v1/users/me/messages/batchModify",
+        ] {
+            let full = summary::google_write_needs_full_body("gmail", "POST", path);
+            let limit = approval_body_peek(Some("gmail"), "POST", path, full);
+            let body = format!(
+                r#"{{{}"addLabelIds":["TRASH"]}}"#,
+                " ".repeat(summary::BODY_PEEK)
+            );
+            let card = |bytes: &[u8], truncated| {
+                summary::summarize_request(
+                    "gmail",
+                    "POST",
+                    path,
+                    None,
+                    approval_summary_body(bytes, full, truncated),
+                )
+                .action
+            };
+            assert_eq!(
+                card(&body.as_bytes()[..limit.min(body.len())], false),
+                "Move to trash"
+            );
+            assert_eq!(card(b"{}", true), "Possible move to trash");
+            let mut oversized = b"{}".to_vec();
+            oversized.resize(summary::GOOGLE_WRITE_BODY_LIMIT + 1, b' ');
+            assert_eq!(
+                card(&oversized[..limit.min(oversized.len())], false),
+                "Possible move to trash"
+            );
+        }
+    }
+
+    #[test]
     fn calendar_approval_reads_past_the_default_peek_and_flags_cutoff() {
         let provider = "google-calendar";
         let method = "PATCH";
         let path = "/calendar/v3/calendars/primary/events/event";
-        let calendar_update = summary::calendar_event_update(provider, method, path);
-        let limit = approval_body_peek(Some(provider), method, path, calendar_update);
+        let google_write = summary::google_write_needs_full_body(provider, method, path);
+        let limit = approval_body_peek(Some(provider), method, path, google_write);
         let body = format!(
             r#"{{"description":"{}","status":"cancelled"}}"#,
             "x".repeat(summary::BODY_PEEK)
@@ -2287,20 +2325,20 @@ pub(crate) mod tests {
         let bytes = &body.as_bytes()[..limit.min(body.len())];
         let card = |body| summary::summarize_request(provider, method, path, None, body).action;
         assert_eq!(
-            card(approval_summary_body(bytes, calendar_update, false)),
+            card(approval_summary_body(bytes, google_write, false)),
             "Cancel calendar event"
         );
         assert_eq!(
             card(approval_summary_body(
                 &bytes[..summary::BODY_PEEK],
-                calendar_update,
+                google_write,
                 true
             )),
             "Possible calendar event cancellation"
         );
         let oversized = vec![b' '; limit];
         assert_eq!(
-            card(approval_summary_body(&oversized, calendar_update, false)),
+            card(approval_summary_body(&oversized, google_write, false)),
             "Possible calendar event cancellation"
         );
     }
