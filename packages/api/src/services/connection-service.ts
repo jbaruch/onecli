@@ -260,6 +260,20 @@ export const reconnectConnection = async (
     executor,
   );
 
+  if (existing.provider === "trakt") {
+    const incoming = credentials.trakt_user_uuid;
+    if (
+      typeof incoming !== "string" ||
+      !incoming.trim() ||
+      incoming !== (await readTraktAccount(existing.credentials, owner))
+    ) {
+      throw new ServiceError(
+        "CONFLICT",
+        "Reconnect requires the same verified Trakt account. Import separately with a different label.",
+      );
+    }
+  }
+
   let reconnectMetadata = options?.metadata;
   let reconnectScopes = options?.scopes;
   if (existing.provider === "github-app") {
@@ -574,6 +588,26 @@ export const deleteConnection = async (
   });
   if (affectedOrg) flushGatewayCache({ organizationId: affectedOrg });
   return affectedOrg;
+};
+
+const readTraktAccount = async (
+  encrypted: string | null,
+  owner: CiphertextOwner,
+): Promise<unknown> => {
+  if (!encrypted) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(
+      await getCrypto().decrypt(encrypted, owner),
+    );
+    return parsed && typeof parsed === "object" && "trakt_user_uuid" in parsed
+      ? parsed.trakt_user_uuid
+      : undefined;
+  } catch {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "Invalid Trakt connection credentials",
+    );
+  }
 };
 
 const readGitHubCredentials = async (

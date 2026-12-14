@@ -126,7 +126,10 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
                 .as_ref()
                 .and_then(|event| event.status.as_ref()?.as_str())
                 .is_some_and(|st| st.eq_ignore_ascii_case("cancelled"));
-            let action = if cancelling {
+            let query_cancellation = req.query_params().any(|(key, value)| {
+                key.eq_ignore_ascii_case("status") && value.eq_ignore_ascii_case("cancelled")
+            });
+            let action = if cancelling || query_cancellation {
                 "Cancel calendar event"
             } else if parsed.is_none() {
                 "Possible calendar event cancellation"
@@ -137,6 +140,9 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
                 id_summary(action, "Event", last_segment(base)).with_kind(SummaryKind::Event);
             // Any explicit status is shown: the policy engine escalates every
             // value other than confirmed/tentative, so the card must too.
+            if query_cancellation {
+                s.push("Status (query)", "cancelled");
+            }
             if let Some(event) = parsed {
                 if let Some(status) = event.status {
                     s.push("Status", status.as_str().unwrap_or("(unrecognized)"));
@@ -376,6 +382,18 @@ mod tests {
         );
         assert_eq!(s.action, "Cancel calendar event");
         assert_eq!(detail(&s, "Status"), Some("Cancelled"));
+    }
+
+    #[test]
+    fn query_cancellation_is_visible_even_with_an_ordinary_body() {
+        for method in ["PATCH", "PUT"] {
+            for body in [b"{}".as_slice(), br#"{"status":"confirmed"}"#] {
+                let path = format!("{EVENTS}/evt?status=tentative&%73tatus=Cancelled");
+                let card = summarize(method, &path, Some(body));
+                assert_eq!(card.action, "Cancel calendar event");
+                assert_eq!(detail(&card, "Status (query)"), Some("cancelled"));
+            }
+        }
     }
 
     #[test]

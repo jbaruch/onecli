@@ -71,7 +71,13 @@ impl RequestSummarizer for Gmail {
                         && b.trim_ascii_start().starts_with(b"{")
                 })
                 .and_then(|body| serde_json::from_slice::<LabelChange>(body).ok());
+            let query_trash = req.query_params().any(|(key, value)| {
+                (key.eq_ignore_ascii_case("addLabelIds")
+                    || key.eq_ignore_ascii_case("add_label_ids"))
+                    && value.eq_ignore_ascii_case("TRASH")
+            });
             let mut s = ApprovalSummary::new(match &change {
+                _ if query_trash => "Move to trash",
                 None => "Possible move to trash",
                 Some(change)
                     if change
@@ -92,6 +98,9 @@ impl RequestSummarizer for Gmail {
                     },
                     id,
                 );
+            }
+            if query_trash {
+                s.push("Add labels (query)", "TRASH");
             }
             if let Some(change) = change {
                 if base.ends_with("/batchModify") {
@@ -302,6 +311,25 @@ mod tests {
             .iter()
             .find(|d| d.label == label)
             .map(|d| d.value.as_str())
+    }
+
+    #[test]
+    fn query_trash_is_visible_for_all_label_change_routes() {
+        for endpoint in [
+            "messages/m/modify",
+            "threads/t/modify",
+            "messages/batchModify",
+        ] {
+            for query in [
+                "addLabelIds=TRASH",
+                "add_label_ids=INBOX&add_label_ids=%74rash",
+            ] {
+                let path = format!("/gmail/v1/users/me/{endpoint}?{query}");
+                let card = summarize("POST", &path, Some(b"{}"));
+                assert_eq!(card.action, "Move to trash");
+                assert_eq!(detail(&card, "Add labels (query)"), Some("TRASH"));
+            }
+        }
     }
 
     const MULTIPART_EMAIL: &str = "To: Lisa <lisa@example.com>\r\n\

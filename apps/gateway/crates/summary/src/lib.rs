@@ -309,10 +309,14 @@ impl SummaryRequest<'_> {
 
     /// The first value of query parameter `key`, decoded. `None` when absent.
     pub fn query_param(&self, key: &str) -> Option<String> {
-        let (_, query) = self.path.split_once('?')?;
-        form_urlencoded::parse(query.as_bytes())
+        self.query_params()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
+    }
+
+    fn query_params(&self) -> form_urlencoded::Parse<'_> {
+        let query = self.path.split_once('?').map_or("", |(_, query)| query);
+        form_urlencoded::parse(query.as_bytes())
     }
 }
 
