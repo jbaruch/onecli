@@ -75,9 +75,11 @@ pub(crate) enum RefreshOutcome {
     /// earlier attempt that flagged the row). Only the user reconnecting can
     /// fix it, so the request is answered with `service_needs_reconnect`.
     NeedsReconnect,
-    /// The refresh could not run or did not succeed. The caller keeps the
-    /// token it came in with, exactly as before serialization existed.
+    /// The refresh could not run or did not succeed. Trakt fails the request;
+    /// other providers may fall back to the token the caller came in with.
     Unavailable,
+    /// Trakt issued a token pair, but the gateway could not make it durable.
+    PersistenceFailed,
 }
 
 impl std::fmt::Debug for RefreshOutcome {
@@ -91,6 +93,7 @@ impl std::fmt::Debug for RefreshOutcome {
             Self::Revoked => f.write_str("Revoked"),
             Self::NeedsReconnect => f.write_str("NeedsReconnect"),
             Self::Unavailable => f.write_str("Unavailable"),
+            Self::PersistenceFailed => f.write_str("PersistenceFailed"),
         }
     }
 }
@@ -210,7 +213,18 @@ pub(crate) async fn refresh_oauth_token(
 
     // Only the request that actually spends looks up the OAuth client; the
     // ones that found a fresh token above never needed it.
-    let byoc = if matches!(refresh.config.body_format, apps::TokenBodyFormat::TraktJson) {
+    let requires_persistence =
+        matches!(refresh.config.body_format, apps::TokenBodyFormat::TraktJson);
+    let byoc = if requires_persistence {
+        // Trakt spends the old refresh token. Require WAL flush even when
+        // the database defaults to asynchronous commit.
+        if let Err(e) = sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await
+        {
+            warn!(provider = %refresh.provider, error = %e, "token refresh: could not require durable commit");
+            return RefreshOutcome::Unavailable;
+        }
         None
     } else {
         engine
@@ -265,7 +279,7 @@ pub(crate) async fn refresh_oauth_token(
         if let Some(rotated) = rotated {
             next["refresh_token"] = Value::String(rotated);
         }
-        persist(
+        let persisted = persist(
             &crypto,
             &mut *tx,
             &owner_org_id,
@@ -275,11 +289,15 @@ pub(crate) async fn refresh_oauth_token(
             &next,
         )
         .await;
+        if requires_persistence && !persisted {
+            return RefreshOutcome::PersistenceFailed;
+        }
         if let Err(e) = tx.commit().await {
             warn!(provider = %provider, error = %e, "token refresh: commit failed; the new token is not stored");
+            if requires_persistence {
+                return RefreshOutcome::PersistenceFailed;
+            }
         }
-        // The token is valid whether or not it was stored: the provider minted
-        // it. Serving it costs nothing even when the row moved on.
         RefreshOutcome::Token {
             access_token,
             expires_at: Some(expires_at),
@@ -366,8 +384,8 @@ pub(crate) async fn flag_revoked_key(
 }
 
 /// Encrypt and store refreshed credentials, only over the ciphertext they were
-/// computed from. Failures are logged and never fail the request: the token is
-/// already in hand.
+/// computed from. Returns whether the write succeeded. If the executor is in
+/// a transaction, the caller must still commit.
 pub(crate) async fn persist<'c, E>(
     crypto: &crypto::CryptoService,
     executor: E,
@@ -376,32 +394,37 @@ pub(crate) async fn persist<'c, E>(
     provider: &str,
     expected: &str,
     creds: &Value,
-) where
+) -> bool
+where
     E: sqlx::PgExecutor<'c>,
 {
     let Ok(json) = serde_json::to_string(creds) else {
         debug!(provider = %provider, "failed to serialize refreshed credentials");
-        return;
+        return false;
     };
     let owner = owners::APP_CONNECTION_CREDENTIALS.owner(owner_org_id, connection_id);
     let encrypted = match crypto.encrypt(&json, &owner).await {
         Ok(encrypted) => encrypted,
         Err(e) => {
             debug!(provider = %provider, error = ?e, "failed to encrypt refreshed credentials");
-            return;
+            return false;
         }
     };
     match db::replace_app_connection_credentials(executor, connection_id, expected, &encrypted)
         .await
     {
-        Ok(true) => debug!(provider = %provider, "persisted refreshed credentials"),
-        Ok(false) => debug!(
-            provider = %provider,
-            connection_id = %connection_id,
-            "connection changed during refresh; keeping the newer stored credentials"
-        ),
+        Ok(true) => true,
+        Ok(false) => {
+            debug!(
+                provider = %provider,
+                connection_id = %connection_id,
+                "connection changed during refresh; keeping the newer stored credentials"
+            );
+            false
+        }
         Err(e) => {
-            warn!(provider = %provider, error = ?e, "failed to persist refreshed credentials")
+            warn!(provider = %provider, error = ?e, "failed to persist refreshed credentials");
+            false
         }
     }
 }

@@ -1958,6 +1958,11 @@ async fn serve_proxied(
                 }
                 debug!(host = %authority, "connection needs reconnect; secret rules serve this path");
             }
+            Ok(AppConnectionResult::CredentialPersistenceFailed { provider }) => {
+                return Ok(proxy::response::credential_resolution_failed_axum(
+                    &provider,
+                ));
+            }
             Ok(AppConnectionResult::NoConnections) => {}
             // Nothing injects, exactly as `NoConnections`; the choices ride
             // along so a downstream failure can be explained (#1137).

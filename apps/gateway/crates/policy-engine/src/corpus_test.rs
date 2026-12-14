@@ -1237,7 +1237,7 @@ fn lone_workspace_default_block_attributes_the_workspace() {
 }
 
 #[test]
-fn trakt_vault_move_permissions_enforce_the_planners_decisions() {
+fn trakt_vault_move_permissions_reject_nonequivalent_plans() {
     #[derive(serde::Deserialize)]
     struct Rehearsal {
         name: String,
@@ -1349,6 +1349,18 @@ fn trakt_vault_move_permissions_enforce_the_planners_decisions() {
             "{}",
             case.name
         );
+        let equivalent = [
+            ("t1", "POST", "/sync/history"),
+            ("t1", "GET", "/sync/history"),
+            ("t2", "POST", "/checkin"),
+            ("t3", "POST", "/checkin"),
+        ]
+        .into_iter()
+        .all(|(id, method, path)| {
+            decide(&before, id, method, path) == decide(&after, id, method, path)
+        });
+        assert_eq!(equivalent, case.name == "identical-tied", "{}", case.name);
+
         // This endpoint is outside the write_sync tool. The t2 rule asks
         // for the whole connection and does not hold the sibling t3.
         assert_eq!(

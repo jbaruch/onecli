@@ -418,7 +418,10 @@ pub async fn materialize_injections<'a>(
                     Some(pending.workspace_id.as_str()),
                 )));
             }
-            Err(crate::connect::TokenFailure::Unavailable) => {
+            Err(
+                crate::connect::TokenFailure::Unavailable
+                | crate::connect::TokenFailure::PersistenceFailed,
+            ) => {
                 warn!(
                     connection_id = %pending.conn.id,
                     provider = %pending.conn.provider,
@@ -426,16 +429,8 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "could not resolve the connection's credential after the request was allowed"
                 );
-                return Err(Box::new(response::json(
-                    StatusCode::BAD_GATEWAY,
-                    serde_json::json!({
-                        "error": response::ERROR_CREDENTIAL_UNAVAILABLE,
-                        "message": format!(
-                            "OneCLI could not obtain a credential for the {} service, \
-                             so the request was not forwarded.",
-                            pending.conn.provider
-                        ),
-                    }),
+                return Err(Box::new(response::credential_resolution_failed(
+                    &pending.conn.provider,
                 )));
             }
         }

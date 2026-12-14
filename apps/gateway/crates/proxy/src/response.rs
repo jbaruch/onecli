@@ -313,6 +313,30 @@ pub fn bad_gateway() -> Response<axum::body::Body> {
     )
 }
 
+fn credential_resolution_failed_json(provider: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": ERROR_CREDENTIAL_UNAVAILABLE,
+        "message": format!(
+            "OneCLI could not obtain a credential for the {provider} service, \
+             so the request was not forwarded."
+        ),
+    })
+}
+
+pub fn credential_resolution_failed<S>(provider: &str) -> Response<ForwardBody<S>> {
+    json(
+        StatusCode::BAD_GATEWAY,
+        credential_resolution_failed_json(provider),
+    )
+}
+
+pub fn credential_resolution_failed_axum(provider: &str) -> Response<axum::body::Body> {
+    json_error_axum(
+        StatusCode::BAD_GATEWAY,
+        credential_resolution_failed_json(provider),
+    )
+}
+
 /// The shared body when more than one of the session's services serves a
 /// request: several accounts of one app, several apps on one path, or
 /// several custom keys on one slot. Each choice names its app.

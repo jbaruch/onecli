@@ -30,9 +30,13 @@ The merge weakens a hard block to a human decision. The v3.1.0 migration owns th
 ## Gate before the owner runs the move on the Mini
 
 1. Run `vault-move.mjs` as a dry run on the restored rehearsal copy.
-2. Proceed only if every workspace reports `permissionsMadeAsk: 0` or the owner accepts each listed conversion
-   in writing. Otherwise align the grants of the agent groups that share a workspace and rerun the dry run.
-3. Re-check destructive-write and Trakt injection rules after the move.
+2. Fail the gate if any workspace reports a nonzero `permissionsMadeAsk`. A hard block becoming
+   approval-required fails equivalence. Resolve the migration differences on the restored copy while
+   preserving the Dec 11 grants, then rerun the dry run.
+3. Compare the migrated tier policies against the Dec 11 least-privilege grants on the restored copy.
+   Proceed only when all decisions are equivalent, including approval requirements. A zero
+   `permissionsMadeAsk` count alone is insufficient. See [NanoClaw #1954](https://github.com/jbaruch/nanoclaw/issues/1954).
+4. Re-check destructive-write and Trakt injection rules after the move.
 
 The regression covers planner output and gateway evaluation. A database-backed run through `apply.ts` and live
 provider requests remain outside this rehearsal.

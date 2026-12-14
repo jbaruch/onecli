@@ -373,50 +373,52 @@ mod tests {
                 "{}",
                 string("name")
             );
-            let host = if provider == "gmail" {
-                "gmail.googleapis.com"
-            } else {
-                "www.googleapis.com"
+            let hosts: Vec<&str> = match case["hosts"].as_array() {
+                Some(hosts) => hosts.iter().map(|host| host.as_str().unwrap()).collect(),
+                None if provider == "gmail" => vec!["gmail.googleapis.com"],
+                None => vec!["www.googleapis.com"],
             };
-            let complete = body.map_or(ConditionBody::None, ConditionBody::Full);
-            for (key, expected) in [
-                ("ordinary", kind == "ordinary"),
-                ("destructive", kind == "destructive"),
-            ] {
-                let tools = vec![string(key).to_string()];
-                assert_eq!(
-                    super::app_target_matches(
-                        provider,
-                        &tools,
-                        host,
-                        method,
-                        path,
-                        complete,
-                        &None,
-                        PolicyAction::Allow
-                    ),
-                    expected,
-                    "{} / {}",
-                    string("name"),
-                    key
-                );
-                // An apparently valid JSON prefix must never authorize an unseen tail.
-                assert_eq!(
-                    super::app_target_matches(
-                        provider,
-                        &tools,
-                        host,
-                        method,
-                        path,
-                        ConditionBody::Truncated(body.unwrap_or(b"")),
-                        &None,
-                        PolicyAction::Allow
-                    ),
-                    key == "destructive",
-                    "truncated {} / {}",
-                    string("name"),
-                    key
-                );
+            for host in hosts {
+                let complete = body.map_or(ConditionBody::None, ConditionBody::Full);
+                for (key, expected) in [
+                    ("ordinary", kind == "ordinary"),
+                    ("destructive", kind == "destructive"),
+                ] {
+                    let tools = vec![string(key).to_string()];
+                    assert_eq!(
+                        super::app_target_matches(
+                            provider,
+                            &tools,
+                            host,
+                            method,
+                            path,
+                            complete,
+                            &None,
+                            PolicyAction::Allow
+                        ),
+                        expected,
+                        "{} / {}",
+                        string("name"),
+                        key
+                    );
+                    // An apparently valid JSON prefix must never authorize an unseen tail.
+                    assert_eq!(
+                        super::app_target_matches(
+                            provider,
+                            &tools,
+                            host,
+                            method,
+                            path,
+                            ConditionBody::Truncated(body.unwrap_or(b"")),
+                            &None,
+                            PolicyAction::Allow
+                        ),
+                        key == "destructive",
+                        "truncated {} / {}",
+                        string("name"),
+                        key
+                    );
+                }
             }
         }
     }

@@ -532,6 +532,7 @@
   {
     "name": "gmail threads/a123/modify body 0",
     "provider": "gmail",
+    "hosts": ["gmail.googleapis.com", "www.googleapis.com"],
     "method": "POST",
     "path": "/gmail/v1/users/me/threads/a123/modify",
     "body": "{\"removeLabelIds\":[\"INBOX\"]}",
@@ -592,6 +593,7 @@
   {
     "name": "gmail threads/a123/modify body 6",
     "provider": "gmail",
+    "hosts": ["gmail.googleapis.com", "www.googleapis.com"],
     "method": "POST",
     "path": "/gmail/v1/users/me/threads/a123/modify",
     "body": "{\"addLabelIds\":[\"trash\"]}",

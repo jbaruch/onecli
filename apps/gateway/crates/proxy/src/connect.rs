@@ -1049,6 +1049,8 @@ pub enum AppConnectionResult {
     /// before any policy or approval hold, because approving it could only
     /// forward a dead token.
     NeedsReconnect { connection: ServiceChoice },
+    /// A rotated token could not be made durable. Refuse the request before forwarding.
+    CredentialPersistenceFailed { provider: String },
 }
 
 /// How one app connection is resolved while the connection serving a
@@ -1267,6 +1269,8 @@ pub enum TokenFailure {
     /// fix it, so the request is answered with `service_needs_reconnect`
     /// before any approval hold.
     NeedsReconnect,
+    /// A rotated token could not be made durable.
+    PersistenceFailed,
 }
 
 /// Whether this connection's access limit asks for a narrowed credential.
@@ -2614,7 +2618,12 @@ impl PolicyEngineExt for PolicyEngine {
                 .await?;
                 // Same rule as the unpinned paths: a dead connection only
                 // answers for a request its provider actually serves.
-                if matches!(result, AppConnectionResult::NeedsReconnect { .. }) && !pin_serves {
+                if matches!(
+                    result,
+                    AppConnectionResult::NeedsReconnect { .. }
+                        | AppConnectionResult::CredentialPersistenceFailed { .. }
+                ) && !pin_serves
+                {
                     return Ok(AppConnectionResult::NoConnections);
                 }
                 return Ok(result);
@@ -2656,10 +2665,13 @@ impl PolicyEngineExt for PolicyEngine {
             // A dead connection whose provider does not serve this path (a lone
             // Gmail account on a `/youtube/` request) is not this request's
             // problem: report nothing, as if it had no credential.
-            if let AppConnectionResult::NeedsReconnect { connection } = &result {
-                if !provider_serves_request(&connection.provider, hostname, request_path) {
-                    return Ok(AppConnectionResult::NoConnections);
-                }
+            if matches!(
+                &result,
+                AppConnectionResult::NeedsReconnect { .. }
+                    | AppConnectionResult::CredentialPersistenceFailed { .. }
+            ) && !provider_serves_request(&conn.provider, hostname, request_path)
+            {
+                return Ok(AppConnectionResult::NoConnections);
             }
             if let AppConnectionResult::Rules {
                 provider,
@@ -2801,6 +2813,13 @@ impl PolicyEngineExt for PolicyEngine {
                     AppConnectionResult::NeedsReconnect { connection } => {
                         if provider_serves_request(&connection.provider, hostname, request_path) {
                             return Ok(AppConnectionResult::NeedsReconnect { connection });
+                        }
+                    }
+                    AppConnectionResult::CredentialPersistenceFailed { provider } => {
+                        if provider_serves_request(&provider, hostname, request_path) {
+                            return Ok(AppConnectionResult::CredentialPersistenceFailed {
+                                provider,
+                            });
                         }
                     }
                     // Nothing to merge from this connection.
@@ -3010,6 +3029,11 @@ impl PolicyEngineExt for PolicyEngine {
             Err(TokenFailure::NeedsReconnect) => {
                 return Ok(AppConnectionResult::NeedsReconnect {
                     connection: ServiceChoice::from_row(conn),
+                });
+            }
+            Err(TokenFailure::PersistenceFailed) => {
+                return Ok(AppConnectionResult::CredentialPersistenceFailed {
+                    provider: conn.provider.clone(),
                 });
             }
             Err(TokenFailure::Unavailable) => return Ok(AppConnectionResult::NoConnections),
@@ -3368,6 +3392,9 @@ impl PolicyEngineExt for PolicyEngine {
                         // fix it. Answered before any approval hold.
                         crate::refresh::RefreshOutcome::NeedsReconnect => {
                             return Err(TokenFailure::NeedsReconnect);
+                        }
+                        crate::refresh::RefreshOutcome::PersistenceFailed => {
+                            return Err(TokenFailure::PersistenceFailed);
                         }
                         crate::refresh::RefreshOutcome::Unavailable if provider == "trakt" => {
                             return Err(TokenFailure::Unavailable);
@@ -6580,6 +6607,9 @@ mod app_preview_tests {
             }
             AppConnectionResult::NeedsReconnect { connection } => {
                 format!("needs_reconnect {}", connection.id)
+            }
+            AppConnectionResult::CredentialPersistenceFailed { provider } => {
+                format!("credential_persistence_failed {provider}")
             }
         }
     }

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -56,6 +56,13 @@ impl Provider {
 async fn token_endpoint(
     State(p): State<Arc<Provider>>,
     Form(form): Form<std::collections::HashMap<String, String>>,
+) -> (axum::http::StatusCode, Json<Value>) {
+    rotate(&p, &form).await
+}
+
+async fn rotate(
+    p: &Provider,
+    form: &std::collections::HashMap<String, String>,
 ) -> (axum::http::StatusCode, Json<Value>) {
     let n = p.calls.fetch_add(1, Ordering::SeqCst) + 1;
     let delay = *p.delay.lock().expect("lock");
@@ -139,6 +146,56 @@ fn config(token_url: &'static str) -> &'static apps::RefreshConfig {
         max_lifetime_secs: None,
         stale_token_error_codes: &[],
     }))
+}
+
+async fn trakt_config(provider: Arc<Provider>) -> &'static apps::RefreshConfig {
+    let app = Router::new()
+        .route(
+            "/token",
+            post(
+                |State(p): State<Arc<Provider>>, Json(fields): Json<_>| async move {
+                    rotate(&p, &fields).await
+                },
+            ),
+        )
+        .route(
+            "/users/settings",
+            get(|| async { Json(json!({"user": {"ids": {"uuid": "test-account"}}})) }),
+        )
+        .with_state(provider);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = Box::leak(format!("http://{addr}/token").into_boxed_str());
+    Box::leak(Box::new(apps::RefreshConfig {
+        endpoint: apps::TokenEndpoint::Fixed {
+            url,
+            alternates: &[],
+        },
+        body_format: apps::TokenBodyFormat::TraktJson,
+        ..*config(url)
+    }))
+}
+
+struct EncryptFailure(Value);
+
+#[async_trait::async_trait]
+impl crypto::EnvelopeCrypto for EncryptFailure {
+    async fn decrypt(&self, _parts: &[&str]) -> anyhow::Result<crypto::Secret> {
+        Ok(crypto::Secret::new(self.0.to_string()))
+    }
+
+    async fn encrypt(&self, _plaintext: &str) -> anyhow::Result<String> {
+        anyhow::bail!("injected encryption failure")
+    }
+
+    async fn seal_v2(
+        &self,
+        _plaintext: &str,
+        _owner: &crypto::CiphertextOwner<'_>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("injected encryption failure")
+    }
 }
 
 // ── Fixtures ─────────────────────────────────────────────────────────────
@@ -366,6 +423,101 @@ async fn provider_asked(provider: &Provider) {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+
+    for failure in [None, Some("encrypt"), Some("update"), Some("commit")] {
+        let working = instance(Duration::from_secs(20)).await;
+        let mut gateway = instance(Duration::from_secs(20)).await;
+        let world = World::seed(pool.clone(), &working).await;
+        let original = json!({
+            "access_token": "at-0",
+            "refresh_token": "rt-0",
+            "expires_at": 1,
+            "client_id": "test-client",
+            "client_secret": "test-secret",
+            "redirect_uri": "http://localhost",
+            "trakt_user_uuid": "test-account",
+        });
+        world.reconnect(&working, &original).await;
+        if failure == Some("encrypt") {
+            sqlx::query(
+                "UPDATE app_connections SET credentials = 'mock:kms:test:value' WHERE id = $1",
+            )
+            .bind(&world.connection_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            gateway.crypto = Arc::new(crypto::CryptoService::from_envelope_backend(Box::new(
+                EncryptFailure(original.clone()),
+            )));
+        }
+
+        let trigger = format!("rfx_{}", uuid::Uuid::new_v4().simple());
+        if matches!(failure, Some("update" | "commit")) {
+            sqlx::query(&format!(
+                "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'injected persistence failure'; END; $$"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (kind, timing) = if failure == Some("commit") {
+                ("CONSTRAINT ", "AFTER UPDATE")
+            } else {
+                ("", "BEFORE UPDATE")
+            };
+            let defer = if failure == Some("commit") {
+                " DEFERRABLE INITIALLY DEFERRED"
+            } else {
+                ""
+            };
+            sqlx::query(&format!(
+                "CREATE {kind}TRIGGER {trigger} {timing} ON app_connections{defer}
+                 FOR EACH ROW WHEN (NEW.id = '{}') EXECUTE FUNCTION {trigger}()",
+                world.connection_id
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let before = stored_ciphertext(&world).await;
+        let provider = Provider::with_live("rt-0");
+        let config = trakt_config(Arc::clone(&provider)).await;
+        let outcome = refresh_oauth_token(
+            &gateway,
+            OAuthRefresh {
+                provider: "trakt",
+                ..world.refresh(config)
+            },
+        )
+        .await;
+
+        if matches!(failure, Some("update" | "commit")) {
+            sqlx::query(&format!("DROP FUNCTION {trigger}() CASCADE"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(provider.calls(), 1, "{failure:?}");
+        assert_eq!(provider.live.lock().unwrap().as_deref(), Some("rt-1"));
+        if failure.is_some() {
+            assert_eq!(outcome, RefreshOutcome::PersistenceFailed, "{failure:?}");
+            assert_eq!(stored_ciphertext(&world).await, before, "{failure:?}");
+        } else {
+            assert_eq!(token(&outcome), Some("at-1"));
+            let stored = world.stored(&working).await.unwrap();
+            assert_eq!(stored["access_token"], "at-1");
+            assert_eq!(stored["refresh_token"], "rt-1");
+        }
+    }
+}
 
 /// The bug itself: concurrent refreshes from two instances must reach the
 /// provider exactly once, every caller must get the one fresh token, and the

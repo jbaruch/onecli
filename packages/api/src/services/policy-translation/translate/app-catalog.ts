@@ -5,7 +5,7 @@ import {
   type AppTool,
 } from "../../../apps/app-permissions";
 import { endpointMatches } from "../endpoint-match";
-import { hostMatches } from "../../../lib/path-match";
+import { hostMatches, pathMatches } from "../../../lib/path-match";
 import { classifyGraphqlBody } from "../graphql";
 import { classifyGoogleWrite } from "../google-write";
 import type { OldCondition, PolicyRequest } from "../types";
@@ -43,6 +43,11 @@ export const allRuleVariants = (tool: AppTool): RuleVariant[] => {
   );
 };
 
+// Mirrors the path-scoped Gmail host rules in the gateway injection registry.
+const gmailMirrorMatches = (host: string, path: string): boolean =>
+  host === "www.googleapis.com" &&
+  (pathMatches(path, "/gmail/*") || pathMatches(path, "/batch/gmail/*"));
+
 /**
  * Does `request` hit any tool in an app target? A tool matches when the request
  * host matches the tool's host and any of its path×method variants matches
@@ -59,7 +64,14 @@ export const appTargetMatches = (
   toolIds.some((toolId) => {
     const tool = getAppTool(provider, toolId);
     if (!tool) return false;
-    if (!hostPatternsOf(tool).some((h) => hostMatches(request.host, h)))
+    const gmailMirror =
+      provider === "gmail" &&
+      !tool.catalogHostsOnly &&
+      gmailMirrorMatches(request.host, request.path);
+    if (
+      !gmailMirror &&
+      !hostPatternsOf(tool).some((h) => hostMatches(request.host, h))
+    )
       return false;
     if (
       tool.googleWriteOps &&
@@ -91,24 +103,26 @@ export const appTargetMatches = (
   });
 
 /**
- * Does `host` match ANY catalog tool host of `provider`? The WHOLE-app match
- * behind a tool-LESS app target (the dialog's "All connections" and an
- * empty-tools resolved `connection` target): host-only — any path/method,
- * conditions ignored — the exact `secret`-target mirror
- * (`catalog.rs::app_target_matches`, empty-tools branch). A tool-narrowed
- * target runs the per-tool fan-out instead (`appTargetMatches`). A
- * catalog-less/unknown provider matches nothing (fail-safe: the permit surface
- * can never exceed the catalog).
+ * Whole-app matching for an app or connection target with no named tools.
+ * Matches catalog hosts and the path-scoped Gmail mirror. Method and rule
+ * conditions are ignored here, as in the empty-tools branch of the gateway's
+ * `catalog.rs::app_target_matches`.
  */
 export const providerHostMatches = (
   host: string,
   provider: string,
+  path?: string,
 ): boolean => {
   const def = getAppPermissionDefinition(provider);
   if (!def) return false;
-  return def.groups.some((group) =>
-    allGroupTools(group).some((tool) =>
-      hostPatternsOf(tool).some((pattern) => hostMatches(host, pattern)),
-    ),
+  return (
+    (provider === "gmail" &&
+      path !== undefined &&
+      gmailMirrorMatches(host, path)) ||
+    def.groups.some((group) =>
+      allGroupTools(group).some((tool) =>
+        hostPatternsOf(tool).some((pattern) => hostMatches(host, pattern)),
+      ),
+    )
   );
 };

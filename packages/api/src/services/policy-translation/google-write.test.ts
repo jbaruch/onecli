@@ -21,23 +21,25 @@ describe("Google destructive writes share a fail-closed corpus with the live gat
     expect(
       classifyGoogleWrite(test.provider, test.method, test.path, test.body),
     ).toBe(test.kind);
-    const request = {
-      host:
-        test.provider === "gmail"
-          ? "gmail.googleapis.com"
-          : "www.googleapis.com",
-      method: test.method,
-      path: test.path,
-      body: test.body ?? undefined,
-      agentId: "fixture-agent",
-      hasInjections: true,
-      isLlmHost: false,
-    };
-    expect(
-      appTargetMatches(request, test.provider, [test.ordinary], null),
-    ).toBe(test.kind === "ordinary");
-    expect(
-      appTargetMatches(request, test.provider, [test.destructive], null),
-    ).toBe(test.kind === "destructive");
+    const hosts = test.hosts ?? [
+      test.provider === "gmail" ? "gmail.googleapis.com" : "www.googleapis.com",
+    ];
+    for (const host of hosts) {
+      const request = {
+        host,
+        method: test.method,
+        path: test.path,
+        body: test.body ?? undefined,
+        agentId: "fixture-agent",
+        hasInjections: true,
+        isLlmHost: false,
+      };
+      expect(
+        appTargetMatches(request, test.provider, [test.ordinary], null),
+      ).toBe(test.kind === "ordinary");
+      expect(
+        appTargetMatches(request, test.provider, [test.destructive], null),
+      ).toBe(test.kind === "destructive");
+    }
   });
 });
