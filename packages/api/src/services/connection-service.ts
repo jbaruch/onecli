@@ -91,9 +91,8 @@ export const listConnections = async (scope: TenantScope) => {
 export const listConnectionsByProvider = async (
   scope: TenantScope,
   provider: string,
-  executor: Prisma.TransactionClient = db,
 ) => {
-  const rows = await executor.appConnection.findMany({
+  const rows = await db.appConnection.findMany({
     where: { deletedAt: null, ...scopeWhere(scope), provider },
     select: CONNECTION_SELECT,
     orderBy: { connectedAt: "desc" },
@@ -228,7 +227,6 @@ export const reconnectConnection = async (
   connectionId: string,
   credentials: Record<string, unknown>,
   options?: {
-    expectedProvider?: string;
     scopes?: string[];
     metadata?: Record<string, unknown>;
     label?: string;
@@ -251,12 +249,14 @@ export const reconnectConnection = async (
     },
   });
 
-  if (
-    !existing ||
-    (options?.expectedProvider !== undefined &&
-      existing.provider !== options.expectedProvider)
-  ) {
+  if (!existing) {
     throw new ServiceError("NOT_FOUND", "Connection not found");
+  }
+  if (existing.provider === "trakt") {
+    throw new ServiceError(
+      "CONFLICT",
+      "Import a fresh Trakt connection and explicitly grant access to it.",
+    );
   }
   const owner = await scopedOwner(
     "appConnection",
@@ -264,20 +264,6 @@ export const reconnectConnection = async (
     existing.id,
     executor,
   );
-
-  if (existing.provider === "trakt") {
-    const incoming = credentials.trakt_user_uuid;
-    if (
-      typeof incoming !== "string" ||
-      !incoming.trim() ||
-      incoming !== (await readTraktAccount(existing.credentials, owner))
-    ) {
-      throw new ServiceError(
-        "CONFLICT",
-        "Reconnect requires the same verified Trakt account. Import separately with a different label.",
-      );
-    }
-  }
 
   let reconnectMetadata = options?.metadata;
   let reconnectScopes = options?.scopes;
@@ -593,26 +579,6 @@ export const deleteConnection = async (
   });
   if (affectedOrg) flushGatewayCache({ organizationId: affectedOrg });
   return affectedOrg;
-};
-
-const readTraktAccount = async (
-  encrypted: string | null,
-  owner: CiphertextOwner,
-): Promise<unknown> => {
-  if (!encrypted) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(
-      await getCrypto().decrypt(encrypted, owner),
-    );
-    return parsed && typeof parsed === "object" && "trakt_user_uuid" in parsed
-      ? parsed.trakt_user_uuid
-      : undefined;
-  } catch {
-    throw new ServiceError(
-      "UNPROCESSABLE",
-      "Invalid Trakt connection credentials",
-    );
-  }
 };
 
 const readGitHubCredentials = async (

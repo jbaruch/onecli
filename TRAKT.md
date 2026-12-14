@@ -1,8 +1,8 @@
 # Native Trakt token renewal
 
-The Trakt connection imports an existing authorized access/refresh token pair and its OAuth client, including the exact redirect URI registered for that application. Import validates the bearer with a read-only account request. It does not spend the refresh token. The API stores the client in its encrypted app configuration and links the connection to it.
+The Trakt connection imports an existing authorized access/refresh token pair and its OAuth client, including the exact redirect URI registered for that application. Import validates the bearer with a read-only account request. It does not spend the refresh token. The API seals the OAuth client, exact callback URI, token pair and verified account UUID together in the connection. Each import accepts only the five declared credential fields.
 
-The imported bearer has no trustworthy mint timestamp, so its stored expiry is zero. The first gateway request renews it through the normal cross-instance refresh lock and encrypted token-pair persistence. Import pins the Trakt user UUID. The gateway checks each renewed bearer against that UUID before storing or using it. Reimport connections without a UUID. If verification fails after rotation, the old refresh token may already be spent and reconnection may be required. Further renewals use the provider's returned lifetime. The connection stores `redirect_uri`; Trakt JSON refresh requests include it unchanged, as required by the [current token contract](https://developer.trakt.tv/?operation=postOauthToken&section=reference). Do not guess it or substitute a new callback when importing an existing grant. Agents receive the API response, not the credentials. Injection is confined to `api.trakt.tv` and supplies the bearer, client ID and API version.
+The imported bearer has no trustworthy mint timestamp, so its stored expiry is zero. The first gateway request renews it through the normal cross-instance refresh lock and encrypted token-pair persistence. Import pins the Trakt user UUID. The gateway checks each renewed bearer against that UUID before storing or using it. Migrate the deployed connection if it predates UUID binding. If verification fails after rotation, the old refresh token may already be spent and reconnection may be required. Further renewals use the provider's returned lifetime. The connection stores `redirect_uri`; Trakt JSON refresh requests include it unchanged, as required by the [current token contract](https://developer.trakt.tv/?operation=postOauthToken&section=reference). Do not guess it or substitute a new callback when importing an existing grant. Agents receive the API response, not the credentials. Injection is confined to `api.trakt.tv` and supplies the bearer, client ID and API version.
 
 ## Cutover from an existing refresher
 
@@ -17,14 +17,18 @@ After native renewal, the old bridge's refresh token is stale. Restoring an old 
 
 Trakt's edge rejects a bare HTTP-client user agent on its OAuth endpoint. The API import and gateway refresh use matching `TRAKT_USER_AGENT` constants in `packages/api/src/apps/trakt.ts` and `apps/gateway/crates/apps/src/lib.rs`. The Trakt integration maintainer checks [Chromium Stable](https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=1) monthly, updates both values together and verifies an actual refresh. Only Trakt receives the user-agent override. Trakt OAuth refresh requests refuse redirects to keep client credentials and rotating refresh tokens on the configured endpoint.
 
-## One OAuth client per workspace
+## Replacement
 
-Each vault or organization stores one Trakt OAuth client, and each connection's refresh token is bound to the client that minted it. Importing a second account with a different client ID or secret is refused (409, `oauth_client_conflict`) while another live connection depends on the saved client, so it can never overwrite it and break that connection's renewal. Reconnecting the only dependent connection may change the client. To use two Trakt applications, use separate vaults, or import the second account with the same application's client.
+Import a fresh connection and explicitly grant the intended agents or vaults access to its new ID. After verifying access, revoke the old grants and retire the previous connection. Use an independently authorized token pair for the replacement so the two connections never compete for the same rotating refresh token.
 
-## Gmail cancellation marker
+## One-time migration
 
-The fork's opaque Gmail cancellation trace marker was dropped with the Gmail tracing patches. Diagnostic equivalents are the Calendar approval card (now `Cancel calendar event` with its `Status`), the policy decision recorded for destructive writes, and upstream's response-status and typed send/timeout errors. No marker was restored.
+During a planned offline upgrade, stop all writers and refreshers for the legacy connection. Back up the encrypted database. Run the migration against the upgraded database with the OSS deployment's `DATABASE_URL` and `SECRET_ENCRYPTION_KEY` set privately in the environment. Pass the existing Trakt connection ID.
 
-## Migration
+```sh
+pnpm --filter @onecli/api exec tsx scripts/migrate-trakt-connection.ts CONNECTION_ID
+```
 
-See `docs/migration-rehearsals/trakt-vault-move.md` for the v3.1 vault-move authorization rehearsal and the pre-move gate.
+The migration reads the linked legacy Trakt client configuration (or the same-scope configuration for an older unlinked import), verifies the existing bearer with Trakt, and seals the credentials on the same connection ID. Existing grants still target that ID. The migration removes the old config in the same transaction and refuses to proceed if it finds other connections that may depend on it. A repeated run on the migrated connection exits successfully without changing the row. Migration requires a still-valid bearer and the original callback URI. If either is unavailable, import an independently authorized pair and explicitly regrant access.
+
+See `docs/migration-rehearsals/trakt-vault-move.md` for the separate v3.1 vault-move authorization rehearsal.

@@ -169,15 +169,13 @@ export interface AppConfigCredentials {
 export const getAppConfigCredentials = async (
   scope: TenantScope,
   provider: string,
-  executor: Prisma.TransactionClient = db,
-  includeDisabled = false,
 ): Promise<AppConfigCredentials | null> => {
-  const config = await executor.appConfig.findUnique({
+  const config = await db.appConfig.findUnique({
     where: appConfigKey(scope, provider),
     select: { id: true, settings: true, credentials: true, enabled: true },
   });
 
-  if (!config || (!config.enabled && !includeDisabled)) return null;
+  if (!config || !config.enabled) return null;
 
   const settings = (config.settings as Record<string, string>) ?? {};
 
@@ -190,7 +188,7 @@ export const getAppConfigCredentials = async (
     decrypted = JSON.parse(
       await getCrypto().decrypt(
         config.credentials,
-        await scopedOwner("appConfig", scope, config.id, executor),
+        await scopedOwner("appConfig", scope, config.id),
       ),
     ) as Record<string, string>;
   } catch (err) {
@@ -399,75 +397,24 @@ const removeLegacyMemberRows = async (scope: TenantScope, key: string) => {
   await db.appConfig.deleteMany({ where });
 };
 
-/**
- * One OAuth client row exists per scope and provider, and a connection's
- * refresh token is bound to the client that minted it. Importing a connection
- * with a DIFFERENT client while another connection still depends on the saved
- * one would overwrite that client and break the other connection's next
- * refresh, so refuse with an actionable error instead. `replacingConnectionId`
- * (the connection being reconnected) is allowed to change the client when it
- * is the only dependent.
- */
-export const assertImportedClientCompatible = async (
-  scope: TenantScope,
-  provider: string,
-  clientId: string,
-  clientSecret: string,
-  replacingConnectionIds: string[] = [],
-  executor: Prisma.TransactionClient = db,
-) => {
-  const key = configKeyFor(provider);
-  const existing = await getAppConfigCredentials(scope, key, executor, true);
-  if (!existing) return;
-  if (
-    existing.fields.clientId === clientId &&
-    existing.fields.clientSecret === clientSecret
-  ) {
-    return;
-  }
-  const dependents = await executor.appConnection.findMany({
-    where: {
-      ...scopeWhere(scope),
-      appConfigId: existing.appConfigId,
-      deletedAt: null,
-      id: { notIn: replacingConnectionIds },
-    },
-    select: { id: true },
-  });
-  if (dependents.length === 0) return;
-  const scopeLabel = isOrgScope(scope) ? "organization" : "vault";
-  throw new ServiceError(
-    "CONFLICT",
-    `Another ${provider} connection in this ${scopeLabel} already uses a different OAuth client. Importing this one would overwrite it and break that connection's token renewal. Import it with the same client ID and secret, or disconnect the existing connection first.`,
-    [
-      {
-        field: "clientId",
-        issue: "oauth_client_conflict",
-        message: "A different OAuth client is already in use",
-      },
-    ],
-  );
-};
-
 export const saveAppConfigWithoutDisconnect = async (
   scope: TenantScope,
   provider: string,
   clientId: string,
   clientSecret: string,
-  executor: Prisma.TransactionClient = db,
 ) => {
   const key = configKeyFor(provider);
-  const target = await executor.appConfig.findUnique({
+  const target = await db.appConfig.findUnique({
     where: appConfigKey(scope, key),
     select: { id: true },
   });
   const rowId = target?.id ?? randomUUID();
   const encryptedCredentials = await getCrypto().encrypt(
     JSON.stringify({ clientSecret }),
-    await scopedOwner("appConfig", scope, rowId, executor),
+    await scopedOwner("appConfig", scope, rowId),
   );
 
-  return executor.appConfig.upsert({
+  return db.appConfig.upsert({
     where: appConfigKey(scope, key),
     create: {
       id: rowId,

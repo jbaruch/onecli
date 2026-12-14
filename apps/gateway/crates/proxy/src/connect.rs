@@ -3369,6 +3369,9 @@ impl PolicyEngineExt for PolicyEngine {
                         crate::refresh::RefreshOutcome::NeedsReconnect => {
                             return Err(TokenFailure::NeedsReconnect);
                         }
+                        crate::refresh::RefreshOutcome::Unavailable if provider == "trakt" => {
+                            return Err(TokenFailure::Unavailable);
+                        }
                         crate::refresh::RefreshOutcome::Unavailable => {}
                     }
                 }

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AppDefinition } from "./types";
 
 // Trakt's OAuth endpoint rejects the bare HTTP-client user agent at its edge.
@@ -6,21 +7,19 @@ import type { AppDefinition } from "./types";
 export const TRAKT_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
 
-const requiredCredential = (
-  fields: Record<string, string>,
-  name: string,
-): string => {
-  const value = fields[name];
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.length > 4096 ||
-    /[^!-~]/.test(value)
-  ) {
-    throw new Error(`Provide a valid Trakt ${name} before connecting.`);
-  }
-  return value;
-};
+const credential = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine((value) => !/[^!-~]/.test(value));
+
+const traktImport = z.strictObject({
+  clientId: credential,
+  clientSecret: credential,
+  accessToken: credential,
+  refreshToken: credential,
+  redirectUri: credential,
+});
 
 export const trakt: AppDefinition = {
   id: "trakt",
@@ -63,11 +62,14 @@ export const trakt: AppDefinition = {
       },
     ],
     exchangeCredentials: async (fields) => {
-      const clientId = requiredCredential(fields, "clientId");
-      requiredCredential(fields, "clientSecret");
-      const accessToken = requiredCredential(fields, "accessToken");
-      const refreshToken = requiredCredential(fields, "refreshToken");
-      const redirectUri = requiredCredential(fields, "redirectUri");
+      const parsed = traktImport.safeParse(fields);
+      if (!parsed.success) {
+        throw new Error(
+          "Provide a valid Trakt OAuth client, token pair and redirect URI using only the declared fields.",
+        );
+      }
+      const { clientId, clientSecret, accessToken, refreshToken, redirectUri } =
+        parsed.data;
       try {
         new URL(redirectUri);
       } catch (error) {
@@ -149,6 +151,7 @@ export const trakt: AppDefinition = {
           // request through its locked, durable refresh instead of guessing.
           expires_at: 0,
           client_id: clientId,
+          client_secret: clientSecret,
           redirect_uri: redirectUri,
           api_version: "2",
         },

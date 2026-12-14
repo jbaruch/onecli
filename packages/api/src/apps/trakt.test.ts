@@ -45,6 +45,7 @@ describe("Trakt credential import", () => {
         token_type: "Bearer",
         expires_at: 0,
         client_id: "fixture-client",
+        client_secret: "fixture-secret",
         redirect_uri: fields.redirectUri,
         api_version: "2",
       },
@@ -67,6 +68,21 @@ describe("Trakt credential import", () => {
     ).rejects.toThrow("Provide a valid Trakt");
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it.each([{ privateKey: "unexpected" }, { clientId: 123 }])(
+    "rejects undeclared fields and wrong types before contacting Trakt",
+    async (invalid) => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      await expect(
+        method.exchangeCredentials({ ...fields, ...invalid } as Record<
+          string,
+          string
+        >),
+      ).rejects.toThrow("Provide a valid Trakt");
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("refuses a relative redirect URI before contacting Trakt", async () => {
     const fetch = vi.fn();

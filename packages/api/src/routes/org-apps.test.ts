@@ -255,9 +255,13 @@ vi.mock("../apps/registry", () => ({
                 ],
               },
             }
-          : undefined,
+          : id === "trakt"
+            ? trakt
+            : undefined,
   getApps: () => [],
 }));
+
+import { trakt } from "../apps/trakt";
 
 import { createApiApp } from "../app";
 import { initCrypto, initOAuthOrg } from "../providers";
@@ -471,6 +475,67 @@ describe("with the standard boot wiring", () => {
       }
     },
   );
+
+  it.each([
+    { path: "/v1/org/apps/trakt/connect", legacy: false },
+    { path: "/v1/apps/trakt/connect", legacy: true },
+  ])("imports independent Trakt rows at $path", async ({ path, legacy }) => {
+    const fetch = vi.fn(async () =>
+      Response.json({
+        user: { username: "same-user", ids: { uuid: "same-account" } },
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const headers = {
+        ...orgKeyHeaders,
+        ...(legacy ? { "x-organization-id": "org-1" } : {}),
+      };
+      const fields = {
+        clientId: "fixture-client",
+        clientSecret: "fixture-secret",
+        accessToken: "fixture-access",
+        refreshToken: "fixture-refresh",
+        redirectUri: "https://fixture.test/callback",
+      };
+      const connect = (body: unknown) =>
+        app.request(path, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+      const first = await connect({ fields });
+      const second = await connect({
+        fields: { ...fields, clientId: "another-client" },
+      });
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect((await first.json()).connection.id).toBe("conn-1");
+      expect((await second.json()).connection.id).toBe("conn-2");
+      expect(
+        store.connections.map(({ credentials }) =>
+          JSON.parse(credentials.slice(4)),
+        ),
+      ).toMatchObject([
+        { client_id: "fixture-client", client_secret: "fixture-secret" },
+        { client_id: "another-client", client_secret: "fixture-secret" },
+      ]);
+
+      expect((await connect({ fields, connectionId: "conn-1" })).status).toBe(
+        400,
+      );
+      expect(
+        (await connect({ fields: { ...fields, privateKey: "extra" } })).status,
+      ).toBe(400);
+      expect(
+        (await connect({ fields: { ...fields, clientId: 42 } })).status,
+      ).toBe(400);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(store.connections).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("an org key held by a mere member dies at authentication", async () => {
     // The org-key admin re-check refuses the key itself (a demoted holder's

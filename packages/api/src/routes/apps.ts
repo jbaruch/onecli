@@ -55,6 +55,7 @@ import {
   listConnections,
   createConnection,
   reconnectConnection,
+  linkConnectionToAppConfig,
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
@@ -64,10 +65,10 @@ import {
   getAppConfig,
   upsertAppConfig,
   deleteAppConfig,
+  saveAppConfigWithoutDisconnect,
   toggleAppConfigEnabled,
   listConfiguredProviders,
 } from "../services/app-config-service";
-import { connectImportedOAuth } from "../services/oauth-import-service";
 import { parseConfigBody } from "../validations/app-config";
 import {
   withAudit,
@@ -722,7 +723,6 @@ export const appRoutes = () => {
           reconnectId,
           credentials,
           {
-            expectedProvider: provider,
             scopes,
             metadata,
             appConfigId: resolved.appConfigId,
@@ -935,36 +935,28 @@ export const appRoutes = () => {
         appConfigId: undefined,
       };
 
-      const importedClient =
-        activeMethod.type === "credentials_import" &&
-        !fields.privateKey &&
-        fields.clientId &&
-        fields.clientSecret
-          ? { id: fields.clientId, secret: fields.clientSecret }
-          : undefined;
-
       let connection: { id: string };
       // The freshly-CREATED connection (never a reconnect or a duplicate):
       // the answer names it, so the dashboard knows a service was added. No
       // agent session changes on either path.
       let created: { id: string; label: string | null } | null = null;
 
-      if (importedClient) {
-        ({ connection, created } = await connectImportedOAuth(
+      if (provider === "trakt") {
+        await getConnectionHooks().beforeCreate(auth.organizationId);
+        const fresh = await createConnection(
           { workspaceId },
           provider,
           credentials,
-          importedClient,
-          { ...connectionOpts, userId: auth.userId },
-          body?.connectionId,
-          () => getConnectionHooks().beforeCreate(auth.organizationId),
-        ));
+          { ...workspaceConnectionOpts, userId: auth.userId, appDefault: null },
+        );
+        connection = fresh;
+        created = { id: fresh.id, label: fresh.label };
       } else if (body?.connectionId) {
         connection = await reconnectConnection(
           { workspaceId },
           body.connectionId,
           credentials,
-          { ...workspaceConnectionOpts, expectedProvider: provider },
+          workspaceConnectionOpts,
         );
       } else {
         const existing = await listConnectionsByProvider(
@@ -1007,6 +999,28 @@ export const appRoutes = () => {
           { workspaceId },
           provider,
           appDef.blocklist,
+        );
+      }
+
+      if (
+        provider !== "trakt" &&
+        activeMethod.type === "credentials_import" &&
+        !fields.privateKey &&
+        fields.clientId &&
+        fields.clientSecret
+      ) {
+        const savedConfig = await saveAppConfigWithoutDisconnect(
+          { workspaceId },
+          provider,
+          fields.clientId,
+          fields.clientSecret,
+        );
+        // This connection was imported alongside its own workspace config — record
+        // that provenance so config removal/refresh can find it.
+        await linkConnectionToAppConfig(
+          { workspaceId },
+          connection.id,
+          savedConfig.id,
         );
       }
 

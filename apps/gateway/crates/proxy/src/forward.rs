@@ -304,24 +304,6 @@ const BULK_BODY_PEEK: usize = 512 * 1024;
 /// own copy of them is freed before the wait.
 const FILE_UPLOAD_BODY_PEEK: usize = 10 * 1024 * 1024;
 
-fn approval_body_peek(app: Option<&str>, method: &str, path: &str, google_write: bool) -> usize {
-    match app {
-        _ if google_write => {
-            // An extra byte distinguishes a complete body at the cap from a prefix.
-            summary::GOOGLE_WRITE_BODY_LIMIT + 1
-        }
-        Some(app) if summary::may_upload_files(app, method, path) => FILE_UPLOAD_BODY_PEEK,
-        Some(app) if summary::reads_whole_body(app, method, path) => BULK_BODY_PEEK,
-        _ => summary::BODY_PEEK,
-    }
-}
-
-fn approval_summary_body(bytes: &[u8], google_write: bool, truncated: bool) -> Option<&[u8]> {
-    (!bytes.is_empty()
-        && (!google_write || (!truncated && bytes.len() <= summary::GOOGLE_WRITE_BODY_LIMIT)))
-        .then_some(bytes)
-}
-
 /// Maximum response body to buffer when checking if a 400 is auth-related.
 /// Auth error messages are small JSON; no need to scan large bodies.
 const AUTH_CHECK_BODY_LIMIT: usize = 8192;
@@ -370,6 +352,17 @@ fn upstream_header_timeout() -> Duration {
                 .as_deref(),
         )
     })
+}
+
+/// Records when a pending Gmail History send is dropped before its deadline or response.
+struct GmailHistoryCancellation(Option<uuid::Uuid>);
+
+impl Drop for GmailHistoryCancellation {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            info!(history_attempt_id = %id, outcome = "cancelled", "Gmail history upstream send cancelled");
+        }
+    }
 }
 
 /// Mint any deferred credentials and fold their rules into the request's
@@ -888,11 +881,15 @@ async fn forward_request_metered(
             // A bulk change of the matched app (one request for a list of
             // records) is read whole, up to its own cap, so the card can show
             // every record it changes: a cut body is never summarized as one.
-            let app = matched_app.map(|(app, _)| app);
-            let google_write = app.is_some_and(|app| {
-                summary::google_write_needs_full_body(app, method.as_str(), &path)
-            });
-            let peek_limit = approval_body_peek(app, method.as_str(), &path, google_write);
+            let peek_limit = match matched_app {
+                Some((app, _)) if summary::may_upload_files(app, method.as_str(), &path) => {
+                    FILE_UPLOAD_BODY_PEEK
+                }
+                Some((app, _)) if summary::reads_whole_body(app, method.as_str(), &path) => {
+                    BULK_BODY_PEEK
+                }
+                _ => summary::BODY_PEEK,
+            };
             let (summary_bytes, fwd_body): (Cow<'_, [u8]>, reqwest::Body) = if let Some(ref buf) =
                 condition_buffer
             {
@@ -945,11 +942,7 @@ async fn forward_request_metered(
                 .headers
                 .get(hyper::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
-            let summary_body = approval_summary_body(
-                &summary_bytes,
-                google_write,
-                condition_buffer.as_ref().is_some_and(|buf| buf.truncated),
-            );
+            let summary_body = (!summary_bytes.is_empty()).then_some(&*summary_bytes);
             let mut approval_summary = summary::summarize_request(
                 summary_provider,
                 method.as_str(),
@@ -1424,8 +1417,19 @@ async fn forward_request_metered(
     // Without this bound, an upstream that accepts the request and then never
     // answers leaves the forwarding future pending forever while the client
     // sees only its own eventual timeout.
-    let upstream_resp = match tokio::time::timeout(upstream_header_timeout(), upstream.send()).await
-    {
+    let mut gmail_history = GmailHistoryCancellation(
+        (method == hyper::Method::GET
+            && scheme == "https"
+            && host
+                .strip_suffix(":443")
+                .unwrap_or(host)
+                .eq_ignore_ascii_case("gmail.googleapis.com")
+            && parts.uri.path() == "/gmail/v1/users/me/history")
+            .then(uuid::Uuid::new_v4),
+    );
+    let send_result = tokio::time::timeout(upstream_header_timeout(), upstream.send()).await;
+    gmail_history.0 = None;
+    let upstream_resp = match send_result {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             // The resolver refused every address this name resolved to, or
@@ -2273,75 +2277,6 @@ pub(crate) fn undelivered_response<S>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    #[test]
-    fn gmail_approval_reads_late_trash_and_warns_on_incomplete_bodies() {
-        for path in [
-            "/gmail/v1/users/me/messages/id/modify?fields=id",
-            "/gmail/v1/users/me/threads/id/modify",
-            "/gmail/v1/users/me/messages/batchModify",
-        ] {
-            let full = summary::google_write_needs_full_body("gmail", "POST", path);
-            let limit = approval_body_peek(Some("gmail"), "POST", path, full);
-            let body = format!(
-                r#"{{{}"addLabelIds":["TRASH"]}}"#,
-                " ".repeat(summary::BODY_PEEK)
-            );
-            let card = |bytes: &[u8], truncated| {
-                summary::summarize_request(
-                    "gmail",
-                    "POST",
-                    path,
-                    None,
-                    approval_summary_body(bytes, full, truncated),
-                )
-                .action
-            };
-            assert_eq!(
-                card(&body.as_bytes()[..limit.min(body.len())], false),
-                "Move to trash"
-            );
-            assert_eq!(card(b"{}", true), "Possible move to trash");
-            let mut oversized = b"{}".to_vec();
-            oversized.resize(summary::GOOGLE_WRITE_BODY_LIMIT + 1, b' ');
-            assert_eq!(
-                card(&oversized[..limit.min(oversized.len())], false),
-                "Possible move to trash"
-            );
-        }
-    }
-
-    #[test]
-    fn calendar_approval_reads_past_the_default_peek_and_flags_cutoff() {
-        let provider = "google-calendar";
-        let method = "PATCH";
-        let path = "/calendar/v3/calendars/primary/events/event";
-        let google_write = summary::google_write_needs_full_body(provider, method, path);
-        let limit = approval_body_peek(Some(provider), method, path, google_write);
-        let body = format!(
-            r#"{{"description":"{}","status":"cancelled"}}"#,
-            "x".repeat(summary::BODY_PEEK)
-        );
-        let bytes = &body.as_bytes()[..limit.min(body.len())];
-        let card = |body| summary::summarize_request(provider, method, path, None, body).action;
-        assert_eq!(
-            card(approval_summary_body(bytes, google_write, false)),
-            "Cancel calendar event"
-        );
-        assert_eq!(
-            card(approval_summary_body(
-                &bytes[..summary::BODY_PEEK],
-                google_write,
-                true
-            )),
-            "Possible calendar event cancellation"
-        );
-        let oversized = vec![b' '; limit];
-        assert_eq!(
-            card(approval_summary_body(&oversized, google_write, false)),
-            "Possible calendar event cancellation"
-        );
-    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 

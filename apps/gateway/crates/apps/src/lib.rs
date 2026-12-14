@@ -3624,6 +3624,7 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
 /// Returns (new_access_token, expires_at, optional_new_refresh_token).
 ///
 /// Client credentials are resolved in order:
+/// Trakt reads its client exclusively from the encrypted connection. Other providers use:
 /// 1. Explicit `client_id`/`client_secret` (from BYOC AppConfig)
 /// 2. Env vars from `RefreshConfig` (platform defaults)
 ///
@@ -3650,18 +3651,34 @@ pub async fn refresh_access_token(
     let token_url = config.endpoint_for_connection(creds).ok_or_else(|| {
         anyhow::anyhow!("connection has no valid account host for its token endpoint")
     })?;
-    let client_id = match byoc_client_id {
-        Some(id) => id.to_string(),
-        None => std::env::var(config.client_id_env)
-            .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_id_env))?,
+    let trakt = matches!(config.body_format, TokenBodyFormat::TraktJson);
+    let connection_client = |field: &str| {
+        creds[field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Trakt connection lacks its OAuth client; migrate or reimport")
+            })
     };
-    let client_secret = match byoc_client_secret {
-        Some(secret) => secret.to_string(),
-        None => std::env::var(config.client_secret_env)
-            .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
+    let (client_id, client_secret) = if trakt {
+        (
+            connection_client("client_id")?,
+            connection_client("client_secret")?,
+        )
+    } else {
+        let resolve = |byoc: Option<&str>, env| {
+            byoc.map(str::to_owned).map_or_else(
+                || std::env::var(env).map_err(|_| anyhow::anyhow!("{env} env var not set")),
+                Ok,
+            )
+        };
+        (
+            resolve(byoc_client_id, config.client_id_env)?,
+            resolve(byoc_client_secret, config.client_secret_env)?,
+        )
     };
 
-    let trakt = matches!(config.body_format, TokenBodyFormat::TraktJson);
     let mut client = reqwest::Client::builder();
     if trakt || matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
         client = client.redirect(reqwest::redirect::Policy::none());
@@ -8508,7 +8525,12 @@ Some("https://test.salesforce.com/services/oauth2/token")
 
     #[tokio::test]
     async fn trakt_refresh_preserves_redirect_uri_and_requires_a_rotated_pair() {
-        let credentials = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback","trakt_user_uuid":"account-a"});
+        let credentials = serde_json::json!({
+            "redirect_uri": "https://fixture.test/Exact/Callback",
+            "trakt_user_uuid": "account-a",
+            "client_id": "client",
+            "client_secret": "secret",
+        });
         let pair = r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#;
         let matching = r#"{"user":{"ids":{"uuid":"account-a"}}}"#;
         for (body, status, profile, succeeds) in [
@@ -8540,25 +8562,39 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 },
                 ..TRAKT_REFRESH
             };
-            let missing = refresh_access_token(
+            assert!(refresh_access_token(
                 &config,
                 "old",
                 Some("client"),
                 Some("secret"),
-                &serde_json::json!({}),
+                &serde_json::json!({})
             )
             .await
-            .expect_err("missing redirect URI");
+            .unwrap_err()
+            .to_string()
+            .contains("lacks its OAuth client"));
+            let mut incomplete = credentials.clone();
+            incomplete.as_object_mut().unwrap().remove("redirect_uri");
+            let missing =
+                refresh_access_token(&config, "old", Some("client"), Some("secret"), &incomplete)
+                    .await
+                    .expect_err("missing redirect URI");
             assert!(missing.to_string().contains("registered redirect URI"));
-            let unbound = serde_json::json!({"redirect_uri":"https://fixture.test/Exact/Callback"});
+            let mut unbound = credentials.clone();
+            unbound.as_object_mut().unwrap().remove("trakt_user_uuid");
             assert!(
                 refresh_access_token(&config, "old", Some("client"), Some("secret"), &unbound)
                     .await
                     .is_err()
             );
-            let result =
-                refresh_access_token(&config, "old", Some("client"), Some("secret"), &credentials)
-                    .await;
+            let result = refresh_access_token(
+                &config,
+                "old",
+                Some("wrong-client"),
+                Some("wrong-secret"),
+                &credentials,
+            )
+            .await;
             assert_eq!(result.is_ok(), succeeds);
             let requests = seen.lock().unwrap();
             assert_eq!(requests.len(), if body == pair { 2 } else { 1 });

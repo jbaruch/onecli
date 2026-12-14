@@ -210,13 +210,17 @@ pub(crate) async fn refresh_oauth_token(
 
     // Only the request that actually spends looks up the OAuth client; the
     // ones that found a fresh token above never needed it.
-    let byoc = engine
-        .resolve_byoc_credentials(
-            refresh.workspace_id,
-            refresh.provider,
-            refresh.connection_id,
-        )
-        .await;
+    let byoc = if matches!(refresh.config.body_format, apps::TokenBodyFormat::TraktJson) {
+        None
+    } else {
+        engine
+            .resolve_byoc_credentials(
+                refresh.workspace_id,
+                refresh.provider,
+                refresh.connection_id,
+            )
+            .await
+    };
 
     // Detached from the request: once the provider is asked, the answer must
     // reach the database even if the request that asked is gone. The task owns

@@ -145,6 +145,14 @@ export const resolveConnectCredentials = async (
     return { ok: false, error: "Missing fields in request body" };
   }
 
+  if (provider === "trakt" && body.connectionId !== undefined) {
+    return {
+      ok: false,
+      error:
+        "Import a fresh Trakt connection and explicitly grant access to it.",
+    };
+  }
+
   // Server-owned fields are resolved from the caller's org and MERGED OVER the
   // submitted ones, so whatever the client sent under those names never reaches
   // `exchangeCredentials` — the point of declaring them (see `ServerField`).
@@ -183,7 +191,7 @@ export const resolveConnectCredentials = async (
     );
   }
 
-  for (const field of requiredFields) {
+  for (const field of provider === "trakt" ? [] : requiredFields) {
     if (!fields[field.name]?.trim()) {
       return { ok: false, error: `${field.label} is required` };
     }

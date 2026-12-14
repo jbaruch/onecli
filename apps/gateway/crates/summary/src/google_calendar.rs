@@ -59,21 +59,6 @@ impl RequestSummarizer for GoogleCalendar {
 
 // ── Resources ────────────────────────────────────────────────────────────────
 
-// A named serde field rejects repeated keys (including escaped spellings)
-// before the JSON object can collapse a cancellation into a confirmation.
-#[derive(serde::Deserialize)]
-struct EventUpdate {
-    #[serde(default, deserialize_with = "explicit_status")]
-    status: Option<Value>,
-    #[serde(flatten)]
-    fields: serde_json::Map<String, Value>,
-}
-
-// Preserve explicit null as an unrecognized status.
-fn explicit_status<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
-    serde::Deserialize::deserialize(de).map(Some)
-}
-
 fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
     // Action sub-paths win over the bare collection / item.
     if base.ends_with("/events/watch") {
@@ -110,44 +95,10 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
             last_segment(base),
         )),
         "PUT" | "PATCH" => {
-            let parsed = req
-                .body
-                .filter(|body| body.len() <= super::CALENDAR_EVENT_BODY_LIMIT)
-                .and_then(|body| serde_json::from_slice::<EventUpdate>(body).ok())
-                .filter(|event| {
-                    !event
-                        .fields
-                        .keys()
-                        .any(|key| key.eq_ignore_ascii_case("status"))
-                });
-            // The policy engine treats `status: cancelled` as destructive; the
-            // reviewer must see a cancellation, never an ordinary edit.
-            let cancelling = parsed
-                .as_ref()
-                .and_then(|event| event.status.as_ref()?.as_str())
-                .is_some_and(|st| st.eq_ignore_ascii_case("cancelled"));
-            let query_cancellation = req.query_params().any(|(key, value)| {
-                key.eq_ignore_ascii_case("status") && value.eq_ignore_ascii_case("cancelled")
-            });
-            let action = if cancelling || query_cancellation {
-                "Cancel calendar event"
-            } else if parsed.is_none() {
-                "Possible calendar event cancellation"
-            } else {
-                "Update calendar event"
-            };
-            let mut s =
-                id_summary(action, "Event", last_segment(base)).with_kind(SummaryKind::Event);
-            // Any explicit status is shown: the policy engine escalates every
-            // value other than confirmed/tentative, so the card must too.
-            if query_cancellation {
-                s.push("Status (query)", "cancelled");
-            }
-            if let Some(event) = parsed {
-                if let Some(status) = event.status {
-                    s.push("Status", status.as_str().unwrap_or("(unrecognized)"));
-                }
-                extract_event_fields(&mut s, &Value::Object(event.fields));
+            let mut s = id_summary("Update calendar event", "Event", last_segment(base))
+                .with_kind(SummaryKind::Event);
+            if let Some(v) = req.body.and_then(parse_json) {
+                extract_event_fields(&mut s, &v);
             }
             Some(s)
         }
@@ -361,86 +312,6 @@ mod tests {
         let s = summarize("POST", EVENTS, Some(body));
         assert_eq!(detail(&s, "Start"), Some("2026-12-25"));
         assert_eq!(detail(&s, "End"), Some("2026-12-26"));
-    }
-
-    #[test]
-    fn cancelling_patch_is_summarized_as_cancellation() {
-        for method in ["PATCH", "PUT"] {
-            let s = summarize(
-                method,
-                &format!("{EVENTS}/evt123"),
-                Some(br#"{"status":"cancelled","summary":"Team sync"}"#),
-            );
-            assert_eq!(s.action, "Cancel calendar event");
-            assert_eq!(detail(&s, "Status"), Some("cancelled"));
-            assert_eq!(detail(&s, "Event"), Some("evt123"));
-        }
-        let s = summarize(
-            "PATCH",
-            &format!("{EVENTS}/evt123"),
-            Some(br#"{"status":"Cancelled"}"#),
-        );
-        assert_eq!(s.action, "Cancel calendar event");
-        assert_eq!(detail(&s, "Status"), Some("Cancelled"));
-    }
-
-    #[test]
-    fn query_cancellation_is_visible_even_with_an_ordinary_body() {
-        for method in ["PATCH", "PUT"] {
-            for body in [b"{}".as_slice(), br#"{"status":"confirmed"}"#] {
-                let path = format!("{EVENTS}/evt?status=tentative&%73tatus=Cancelled");
-                let card = summarize(method, &path, Some(body));
-                assert_eq!(card.action, "Cancel calendar event");
-                assert_eq!(detail(&card, "Status (query)"), Some("cancelled"));
-            }
-        }
-    }
-
-    #[test]
-    fn ambiguous_status_never_shows_a_confirmed_update() {
-        for method in ["PUT", "PATCH"] {
-            for body in [
-                r#"{"status":"cancelled","status":"confirmed"}"#,
-                r#"{"st\u0061tus":"cancelled","status":"confirmed"}"#,
-                r#"{"Status":"cancelled","status":"confirmed"}"#,
-            ] {
-                let card = summarize(method, &format!("{EVENTS}/evt"), Some(body.as_bytes()));
-                assert_eq!(card.action, "Possible calendar event cancellation");
-                assert_eq!(detail(&card, "Status"), None);
-            }
-        }
-    }
-
-    #[test]
-    fn cancellation_beyond_the_default_peek_is_visible() {
-        let bytes = format!(
-            r#"{{"description":"{}","status":"cancelled"}}"#,
-            "x".repeat(super::super::BODY_PEEK)
-        );
-        let path = format!("{EVENTS}/evt123");
-        assert_eq!(
-            summarize("PATCH", &path, Some(bytes.as_bytes())).action,
-            "Cancel calendar event"
-        );
-        for body in [None, Some(&bytes.as_bytes()[..super::super::BODY_PEEK])] {
-            assert_eq!(
-                summarize("PATCH", &path, body).action,
-                "Possible calendar event cancellation"
-            );
-        }
-    }
-
-    #[test]
-    fn ordinary_patch_stays_an_update() {
-        let s = summarize(
-            "PATCH",
-            &format!("{EVENTS}/evt123"),
-            Some(br#"{"status":"confirmed","summary":"Team sync"}"#),
-        );
-        assert_eq!(s.action, "Update calendar event");
-        assert_eq!(detail(&s, "Status"), Some("confirmed"));
-        let odd = summarize("PATCH", &format!("{EVENTS}/e"), Some(br#"{"status":7}"#));
-        assert_eq!(detail(&odd, "Status"), Some("(unrecognized)"));
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { generateCookie, setCookie } from "hono/cookie";
 import { parse as parseCookies } from "hono/utils/cookie";
 import type { Context } from "hono";
 import { resolveOrgAppCredentials } from "./resolve-org-credentials";
-import { connectImportedOAuth } from "../services/oauth-import-service";
+import { saveAppConfigWithoutDisconnect } from "../services/app-config-service";
 import { getApp } from "./registry";
 import {
   authorizeScopesFor,
@@ -18,6 +18,7 @@ import { setPartialGrantParams } from "./missing-permissions";
 import {
   createConnection,
   reconnectConnection,
+  linkConnectionToAppConfig,
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
@@ -362,12 +363,7 @@ export const tryHandleOrgCallback = async (
             { organizationId },
             reconnectId,
             credentials,
-            {
-              expectedProvider: provider,
-              scopes,
-              metadata,
-              appConfigId: resolved.appConfigId,
-            },
+            { scopes, metadata, appConfigId: resolved.appConfigId },
           )
         : await createConnection({ organizationId }, provider, credentials, {
             scopes,
@@ -444,21 +440,21 @@ export const orgConnect = async (
   // new shared service on to its vaults.
   let created: { id: string; label: string | null } | null = null;
 
-  if (fields && !fields.privateKey && fields.clientId && fields.clientSecret) {
-    ({ connection, created } = await connectImportedOAuth(
+  if (provider === "trakt") {
+    const fresh = await createConnection(
       { organizationId },
       provider,
       credentials,
-      { id: fields.clientId, secret: fields.clientSecret },
-      options,
-      connectionId,
-    ));
+      connectOpts,
+    );
+    connection = fresh;
+    created = { id: fresh.id, label: fresh.label };
   } else if (connectionId) {
     connection = await reconnectConnection(
       { organizationId },
       connectionId,
       credentials,
-      { ...connectOpts, expectedProvider: provider },
+      connectOpts,
     );
   } else {
     const existing = await listConnectionsByProvider(
@@ -494,6 +490,28 @@ export const orgConnect = async (
 
   if (appDef?.blocklist?.length) {
     await initBlocklistDefaults({ organizationId }, provider, appDef.blocklist);
+  }
+
+  if (
+    provider !== "trakt" &&
+    fields &&
+    !fields.privateKey &&
+    fields.clientId &&
+    fields.clientSecret
+  ) {
+    const savedConfig = await saveAppConfigWithoutDisconnect(
+      { organizationId },
+      provider,
+      fields.clientId,
+      fields.clientSecret,
+    );
+    // Imported alongside its own organization config: record that so config
+    // removal and refresh can find it (as the vault's credentials import does).
+    await linkConnectionToAppConfig(
+      { organizationId },
+      connection.id,
+      savedConfig.id,
+    );
   }
 
   // An organization's connection reaches every vault that has it, and that

@@ -309,14 +309,10 @@ impl SummaryRequest<'_> {
 
     /// The first value of query parameter `key`, decoded. `None` when absent.
     pub fn query_param(&self, key: &str) -> Option<String> {
-        self.query_params()
+        let (_, query) = self.path.split_once('?')?;
+        form_urlencoded::parse(query.as_bytes())
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
-    }
-
-    fn query_params(&self) -> form_urlencoded::Parse<'_> {
-        let query = self.path.split_once('?').map_or("", |(_, query)| query);
-        form_urlencoded::parse(query.as_bytes())
     }
 }
 
@@ -377,24 +373,6 @@ pub fn record_resolver(provider: &str) -> Option<&'static dyn RecordResolver> {
         "google-drive" => Some(&GOOGLE_DRIVE),
         _ => None,
     }
-}
-
-pub const GOOGLE_WRITE_BODY_LIMIT: usize = 1024 * 1024;
-pub const CALENDAR_EVENT_BODY_LIMIT: usize = GOOGLE_WRITE_BODY_LIMIT;
-
-pub fn google_write_needs_full_body(provider: &str, method: &str, path: &str) -> bool {
-    calendar_event_update(provider, method, path)
-        || (provider == "gmail"
-            && method == "POST"
-            && gmail::is_label_change(path.split('?').next().unwrap_or_default()))
-}
-
-pub fn calendar_event_update(provider: &str, method: &str, path: &str) -> bool {
-    provider == "google-calendar"
-        && matches!(method, "PUT" | "PATCH")
-        && path.split('?').next().is_some_and(|base| {
-            base.starts_with("/calendar/v3/calendars/") && base.contains("/events/")
-        })
 }
 
 /// Whether this request's card must read its body whole, up to the gateway's
