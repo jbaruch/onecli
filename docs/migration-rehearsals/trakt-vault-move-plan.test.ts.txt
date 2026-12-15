@@ -1,3 +1,4 @@
+import { audit, gate } from "./vault-gate";
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
@@ -148,4 +149,34 @@ it("replays the v3.1.0 planner and verifies the gateway rehearsal fixture", () =
   } else {
     expect(fixture).toEqual(JSON.parse(readFileSync(path, "utf8")));
   }
+});
+
+it("stops for every weakened block and binds owner acceptance to the report", () => {
+  for (const { rules, tied, madeAsk } of cases) {
+    const report = audit(input(rules, tied));
+    const result = gate([report]);
+    expect(result.pass).toBe(madeAsk === 0);
+    if (madeAsk) {
+      const block = report.changes.find((c) =>
+        c.sources.some((s) => s.id === "a1"),
+      );
+      expect(block?.after[0]).toMatchObject({
+        action: "allow",
+        requireApproval: true,
+      });
+      expect(gate([report], result.digest).pass).toBe(true);
+      expect(gate([report], "stale").pass).toBe(false);
+    }
+  }
+  expect(gate([]).pass).toBe(false);
+});
+
+it("lists both sources even when a block and allow collapse to one ask", () => {
+  const other = g("b3", "b", 5, [conn("t1", ["write_sync"])]);
+  const report = audit(input([write, other], true));
+  expect(report.refusals).toEqual([]);
+  expect(
+    report.changes.flatMap((c) => c.sources.map((s) => s.id)).sort(),
+  ).toEqual(["a1", "b3"]);
+  expect(gate([report]).pass).toBe(false);
 });

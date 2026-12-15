@@ -1,0 +1,15 @@
+import { db } from "@onecli/db";
+import { listOrganizationIds, loadOrganization } from "./load";
+import { audit, gate } from "./vault-gate";
+
+try {
+  const reports = [];
+  for (const id of await listOrganizationIds(db)) {
+    reports.push(audit(await loadOrganization(db, id)));
+  }
+  const result = gate(reports, process.env.OWNER_ACCEPTED_VAULT_SHA256);
+  console.log(JSON.stringify({ reports, ...result }, null, 2));
+  if (!result.pass) process.exitCode = 1;
+} finally {
+  await db.$disconnect();
+}
