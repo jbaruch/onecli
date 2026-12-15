@@ -157,8 +157,8 @@ it("stops for every weakened block and binds owner acceptance to the report", ()
     const result = gate([report]);
     expect(result.pass).toBe(madeAsk === 0);
     if (madeAsk) {
-      const block = report.changes.find((c) =>
-        c.sources.some((s) => s.id === "a1"),
+      const block = report.changes.find(
+        (c) => "sources" in c && c.sources.some((s) => s.id === "a1"),
       );
       expect(block?.after[0]).toMatchObject({
         action: "allow",
@@ -176,7 +176,38 @@ it("lists both sources even when a block and allow collapse to one ask", () => {
   const report = audit(input([write, other], true));
   expect(report.refusals).toEqual([]);
   expect(
-    report.changes.flatMap((c) => c.sources.map((s) => s.id)).sort(),
+    report.changes
+      .flatMap((c) => ("sources" in c ? c.sources.map((s) => s.id) : []))
+      .sort(),
   ).toEqual(["a1", "b3"]);
   expect(gate([report]).pass).toBe(false);
+});
+
+it("flags a block moved behind an overlapping allow by the merge", () => {
+  const allow = [conn("t1", ["write_sync"])];
+  const block = [conn("t1", ["write_sync", "read_all"])];
+  const data = input(
+    [
+      g("a1", "a", 1, allow),
+      g("a2", "a", 2, block, { action: "block" }),
+      g("b1", "b", 3, block, { action: "block" }),
+      g("b2", "b", 4, allow),
+    ],
+    true,
+  );
+  // Storage order and published row IDs must not decide precedence.
+  const workspace = data.workspaces[0]!;
+  workspace.published = workspace.draft
+    .map((r) => ({ ...r, id: `published-${r.id}` }))
+    .reverse();
+  const report = audit(data);
+  expect(report.refusals).toEqual([]);
+  expect(gate([report]).pass).toBe(false);
+  expect(report.changes).toMatchObject([
+    {
+      agent: "b",
+      before: [{ action: "block" }, { action: "allow" }],
+      after: [{ action: "allow" }, { action: "block" }],
+    },
+  ]);
 });
