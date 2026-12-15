@@ -6508,7 +6508,7 @@ mod app_preview_tests {
 
     const HOST: &str = "www.googleapis.com";
     const CALENDAR: &str = "/calendar/v3/events";
-    /// The calendar provider's second path on the same host.
+    /// An unsupported batch on the same host.
     const CALENDAR_BATCH: &str = "/batch/calendar/v3";
     const GMAIL: &str = "/gmail/v1/users/me/messages";
 
@@ -6660,7 +6660,7 @@ mod app_preview_tests {
             .expect("decides");
         assert_eq!(
             outline(&one),
-            r#"rules winner=Some("c1") provider=google-calendar paths=["/batch/calendar/*", "/calendar/*"] pending=0"#
+            r#"rules winner=Some("c1") provider=google-calendar paths=["/calendar/*"] pending=0"#
         );
         assert_eq!(counting.calls.load(Ordering::SeqCst), 0, "a cache call");
 
@@ -6737,9 +6737,19 @@ mod app_preview_tests {
         let three = vec![cal_a.clone(), cal_b.clone(), mail.clone()];
         let cases: [(&str, &[db::AppConnectionRow], &str, Option<&str>); 13] = [
             ("one, its path", &one, CALENDAR, None),
-            ("one, its second path", &one, CALENDAR_BATCH, None),
-            ("two accounts, second path", &twins, CALENDAR_BATCH, None),
-            ("two providers, second path", &two, CALENDAR_BATCH, None),
+            ("one, unsupported batch", &one, CALENDAR_BATCH, None),
+            (
+                "two accounts, unsupported batch",
+                &twins,
+                CALENDAR_BATCH,
+                None,
+            ),
+            (
+                "two providers, unsupported batch",
+                &two,
+                CALENDAR_BATCH,
+                None,
+            ),
             ("one, another path", &one, GMAIL, None),
             ("one, pinned off its path", &one, GMAIL, Some("c1")),
             ("two providers, calendar", &two, CALENDAR, None),

@@ -45,8 +45,7 @@ export const allRuleVariants = (tool: AppTool): RuleVariant[] => {
 
 // Mirrors the path-scoped Gmail host rules in the gateway injection registry.
 const gmailMirrorMatches = (host: string, path: string): boolean =>
-  host === "www.googleapis.com" &&
-  (pathMatches(path, "/gmail/*") || pathMatches(path, "/batch/gmail/*"));
+  host === "www.googleapis.com" && pathMatches(path, "/gmail/*");
 
 /**
  * Does `request` hit any tool in an app target? A tool matches when the request

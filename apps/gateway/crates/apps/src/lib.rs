@@ -961,7 +961,7 @@ static APP_PROVIDERS: &[AppProvider] = &[
         host_rules: &[
             HostRule {
                 pattern: HostPattern::Exact("gmail.googleapis.com"),
-                path_prefix: None,
+                path_prefix: Some("/gmail/"),
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
                 credential_host_field: None,
@@ -970,13 +970,6 @@ static APP_PROVIDERS: &[AppProvider] = &[
             HostRule {
                 pattern: HostPattern::Exact("www.googleapis.com"),
                 path_prefix: Some("/gmail/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/batch/gmail/"),
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
                 credential_host_field: None,
@@ -993,22 +986,13 @@ static APP_PROVIDERS: &[AppProvider] = &[
     AppProvider {
         provider: "google-calendar",
         display_name: "Google Calendar",
-        host_rules: &[
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/calendar/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/batch/calendar/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-        ],
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("www.googleapis.com"),
+            path_prefix: Some("/calendar/"),
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
         refresh: Some(&GOOGLE_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
@@ -3014,7 +2998,7 @@ pub fn provider_for_host_and_path(
         return path_match;
     }
 
-    // Fallback: host-only match for dedicated subdomains (e.g., gmail.googleapis.com).
+    // Fallback: host-only match for dedicated subdomains (e.g., api.github.com).
     // Skip when the host has path-scoped providers (shared hosts like
     // www.googleapis.com) — the first match would be arbitrary and misleading.
     if host_has_path_scoped_providers(hostname) {
@@ -4425,7 +4409,7 @@ mod tests {
             "/drive/*"
         );
         // Dedicated subdomains use wildcard
-        assert_eq!(path_pattern_for("gmail", "gmail.googleapis.com"), "*");
+        assert_eq!(path_pattern_for("gmail", "gmail.googleapis.com"), "/gmail/*");
         assert_eq!(path_pattern_for("github", "api.github.com"), "*");
     }
 
@@ -4615,18 +4599,21 @@ mod tests {
     }
 
     #[test]
-    fn google_calendar_produces_two_injection_rules() {
-        let rules =
-            build_app_injection_rules("google-calendar", "www.googleapis.com", "ya29.cal_test");
-        assert_eq!(
-            rules.len(),
-            2,
-            "expected two rules for Calendar on www.googleapis.com"
-        );
-
-        let patterns: Vec<&str> = rules.iter().map(|(p, _)| p.as_str()).collect();
-        assert!(patterns.contains(&"/calendar/*"));
-        assert!(patterns.contains(&"/batch/calendar/*"));
+    fn unclassified_google_batches_never_receive_mail_or_calendar_credentials() {
+        for (provider, host, service) in [
+            ("gmail", "gmail.googleapis.com", "gmail"),
+            ("gmail", "www.googleapis.com", "gmail"),
+            ("google-calendar", "www.googleapis.com", "calendar"),
+        ] {
+            let rules = build_app_injection_rules(provider, host, "fixture");
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].0, format!("/{service}/*"));
+            for suffix in ["", "/", "/v1", "/v3?alt=json"] {
+                let path = format!("/batch/{service}{suffix}");
+                assert!(!inject::path_matches(&path, &rules[0].0));
+                assert_eq!(provider_for_host_and_path(host, &path), None);
+            }
+        }
     }
 
     // ── Google Drive ──────────────────────────────────────────────────
@@ -5460,12 +5447,6 @@ mod tests {
 
     #[test]
     fn provider_for_host_and_path_matches_batch_endpoints() {
-        let result = provider_for_host_and_path("www.googleapis.com", "/batch/calendar/v3");
-        assert_eq!(result, Some(("google-calendar", "Google Calendar")));
-
-        let result = provider_for_host_and_path("www.googleapis.com", "/batch/gmail/v1");
-        assert_eq!(result, Some(("gmail", "Gmail")));
-
         let result = provider_for_host_and_path("www.googleapis.com", "/batch/drive/v3");
         assert_eq!(result, Some(("google-drive", "Google Drive")));
 
@@ -5546,7 +5527,7 @@ mod tests {
 
     #[test]
     fn dedicated_subdomain_is_not_path_scoped() {
-        assert!(!host_has_path_scoped_providers("gmail.googleapis.com"));
+        assert!(host_has_path_scoped_providers("gmail.googleapis.com"));
         assert!(!host_has_path_scoped_providers("api.github.com"));
     }
 
