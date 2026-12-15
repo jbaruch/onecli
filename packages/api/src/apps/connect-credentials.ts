@@ -149,7 +149,7 @@ export const resolveConnectCredentials = async (
     return {
       ok: false,
       error:
-        "Import a fresh Trakt connection and explicitly grant access to it.",
+        "Trakt imports identify the connection by account. Omit connectionId.",
     };
   }
 

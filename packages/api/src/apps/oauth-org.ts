@@ -17,6 +17,7 @@ import {
 import { setPartialGrantParams } from "./missing-permissions";
 import {
   createConnection,
+  importTraktConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
@@ -441,14 +442,11 @@ export const orgConnect = async (
   let created: { id: string; label: string | null } | null = null;
 
   if (provider === "trakt") {
-    const fresh = await createConnection(
+    ({ connection, created } = await importTraktConnection(
       { organizationId },
-      provider,
       credentials,
       connectOpts,
-    );
-    connection = fresh;
-    created = { id: fresh.id, label: fresh.label };
+    ));
   } else if (connectionId) {
     connection = await reconnectConnection(
       { organizationId },

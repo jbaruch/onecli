@@ -19,7 +19,7 @@ Trakt's edge rejects a bare HTTP-client user agent on its OAuth endpoint. The AP
 
 ## Replacement
 
-Import a fresh connection and explicitly grant the intended agents or vaults access to its new ID. After verifying access, revoke the old grants and retire the previous connection. Use an independently authorized token pair for the replacement so the two connections never compete for the same rotating refresh token.
+Reimport a valid pair into the same scope. The verified account UUID selects the existing connection and preserves its ID and grants, even after a username change. Check those grants before reimporting. A different account gets a new ID. Resolve duplicate or cross-vault ownership in the organization before importing. Never reuse a grant across organizations.
 
 ## One-time migration
 

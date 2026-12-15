@@ -54,6 +54,7 @@ import {
 import {
   listConnections,
   createConnection,
+  importTraktConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
@@ -942,15 +943,12 @@ export const appRoutes = () => {
       let created: { id: string; label: string | null } | null = null;
 
       if (provider === "trakt") {
-        await getConnectionHooks().beforeCreate(auth.organizationId);
-        const fresh = await createConnection(
+        ({ connection, created } = await importTraktConnection(
           { workspaceId },
-          provider,
           credentials,
-          { ...workspaceConnectionOpts, userId: auth.userId, appDefault: null },
-        );
-        connection = fresh;
-        created = { id: fresh.id, label: fresh.label };
+          { ...workspaceConnectionOpts, userId: auth.userId },
+          () => getConnectionHooks().beforeCreate(auth.organizationId),
+        ));
       } else if (body?.connectionId) {
         connection = await reconnectConnection(
           { workspaceId },

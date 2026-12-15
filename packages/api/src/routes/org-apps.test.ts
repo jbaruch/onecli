@@ -53,6 +53,9 @@ vi.mock("@onecli/db", async () => {
   return {
     Prisma: {},
     db: {
+      $transaction: async (run: (tx: unknown) => Promise<unknown>) =>
+        run((await import("@onecli/db")).db),
+      $executeRaw: async () => 1,
       managingKey: mockedOldKeys([
         {
           key: ORG_KEY,
@@ -479,7 +482,7 @@ describe("with the standard boot wiring", () => {
   it.each([
     { path: "/v1/org/apps/trakt/connect", legacy: false },
     { path: "/v1/apps/trakt/connect", legacy: true },
-  ])("imports independent Trakt rows at $path", async ({ path, legacy }) => {
+  ])("reuses the verified Trakt account at $path", async ({ path, legacy }) => {
     const fetch = vi.fn(async () =>
       Response.json({
         user: { username: "same-user", ids: { uuid: "same-account" } },
@@ -511,13 +514,15 @@ describe("with the standard boot wiring", () => {
       expect(first.status).toBe(200);
       expect(second.status).toBe(200);
       expect((await first.json()).connection.id).toBe("conn-1");
-      expect((await second.json()).connection.id).toBe("conn-2");
+      expect(await second.json()).toEqual({
+        success: true,
+        connectionId: "conn-1",
+      });
       expect(
         store.connections.map(({ credentials }) =>
           JSON.parse(credentials.slice(4)),
         ),
       ).toMatchObject([
-        { client_id: "fixture-client", client_secret: "fixture-secret" },
         { client_id: "another-client", client_secret: "fixture-secret" },
       ]);
 
@@ -531,7 +536,7 @@ describe("with the standard boot wiring", () => {
         (await connect({ fields: { ...fields, clientId: 42 } })).status,
       ).toBe(400);
       expect(fetch).toHaveBeenCalledTimes(2);
-      expect(store.connections).toHaveLength(2);
+      expect(store.connections).toHaveLength(1);
     } finally {
       vi.unstubAllGlobals();
     }
