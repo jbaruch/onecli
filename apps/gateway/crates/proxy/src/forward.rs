@@ -517,7 +517,7 @@ async fn forward_request_metered(
     if raw.contains('\\')
         || raw.split('/').any(|segment| {
             matches!(
-                segment.to_ascii_lowercase().as_str(),
+                segment.to_ascii_lowercase().replace("%25", "%").as_str(),
                 "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
             )
         })
@@ -2292,7 +2292,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refuse_dot_segments_before_forwarding_on_any_host() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for segment in [".", "..", "%2e", "%2E.", ".%2e", "%2e%2E"] {
+        for segment in [
+            ".",
+            "..",
+            "%2e",
+            "%2E.",
+            ".%2e",
+            "%2e%2E",
+            "%252e%252e",
+            "%252E",
+            "%2E%252e",
+            ".%252E",
+        ] {
             // A URL client would resolve the traversal before it hit the gateway.
             let gateway = gateway_serving_one_request("127.0.0.1:1".parse().unwrap()).await;
             let mut stream = tokio::net::TcpStream::connect(gateway).await.unwrap();
