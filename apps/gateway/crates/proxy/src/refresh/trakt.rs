@@ -13,6 +13,18 @@ use zeroize::Zeroizing;
 
 type Pair = (String, i64, Option<String>);
 
+/// A single-use refresh may have succeeded without returning a usable pair.
+#[derive(Debug)]
+pub(super) struct UnresolvedSpend;
+
+impl std::fmt::Display for UnresolvedSpend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unresolved Trakt spend")
+    }
+}
+
+impl std::error::Error for UnresolvedSpend {}
+
 pub(super) async fn rotate(
     pool: &PgPool,
     crypto: &CryptoService,
@@ -46,7 +58,7 @@ pub(super) async fn rotate(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((wrapped, pair)) = pending {
-        let pair = pair.ok_or_else(|| anyhow::anyhow!("unresolved Trakt spend"))?;
+        let pair = pair.ok_or(UnresolvedSpend)?;
         let key = crypto.decrypt(&wrapped, &owner).await?;
         let local = CryptoService::from_base64_key(key.expose())?;
         let plaintext = local.decrypt(&pair, &pair_owner).await?;
@@ -80,9 +92,8 @@ pub(super) async fn rotate(
 
     let pair = match apps::refresh_access_token(config, token, None, None, current).await {
         Ok(pair) => pair,
-        Err(error) if error.is::<apps::TraktExchangeRefused>() => {
-            // A definite non-success can be retried. An ambiguous transport
-            // failure leaves the reservation in place.
+        Err(error) if error.is::<apps::CredentialRevoked>() => {
+            // Only a permanent refusal rules out a successful rotation.
             sqlx::query("DELETE FROM trakt_rotations WHERE connection_id=$1 AND wrapped_key=$2")
                 .bind(id)
                 .bind(&wrapped)
@@ -90,7 +101,9 @@ pub(super) async fn rotate(
                 .await?;
             return Err(error);
         }
-        Err(error) => return Err(error),
+        // A proxy error, timeout or unusable reply can follow consumption.
+        // Keep the reservation even if the operator reimports the same token.
+        Err(_) => return Err(UnresolvedSpend.into()),
     };
     // The detached task retains the only copy until a durable write succeeds.
     // Retrying the same ciphertext is safe even after a lost commit reply.

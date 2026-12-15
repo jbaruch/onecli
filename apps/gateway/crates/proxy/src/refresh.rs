@@ -73,8 +73,8 @@ pub(crate) enum RefreshOutcome {
     /// The connection is gone or disconnected, so nothing from the caller's
     /// stale copy may be injected.
     Revoked,
-    /// The provider refused this credential's refresh token (now, or on an
-    /// earlier attempt that flagged the row). Only the user reconnecting can
+    /// The provider refused the token or a single-use exchange has an
+    /// unknown outcome. Only the user reconnecting can
     /// fix it, so the request is answered with `service_needs_reconnect`.
     NeedsReconnect,
     /// The refresh could not run or did not succeed. Trakt fails the request;
@@ -197,8 +197,8 @@ pub(crate) async fn refresh_oauth_token(
         };
     }
 
-    // The provider already refused exactly this credential: asking again
-    // cannot succeed. A reconnect stores a new credential and clears the flag.
+    // A refused or potentially spent credential must not be retried.
+    // Reconnecting stores a new credential and clears the flag.
     if stored.reauth_required {
         return RefreshOutcome::NeedsReconnect;
     }
@@ -273,10 +273,9 @@ pub(crate) async fn refresh_oauth_token(
         };
         let (access_token, expires_at, rotated) = match result {
             Ok(minted) => minted,
-            Err(e) if e.is::<apps::CredentialRevoked>() => {
-                return flag_refused(tx, &connection_id, &provider, &stored).await;
+            Err(e) if e.is::<apps::CredentialRevoked>() || e.is::<trakt::UnresolvedSpend>() => {
+                return flag_needs_reconnect(tx, &connection_id, &provider, &stored).await;
             }
-            Err(e) if e.is::<apps::TraktExchangeRefused>() => return RefreshOutcome::Unavailable,
             Err(_) if requires_persistence => {
                 warn!(
                     connection_id,
@@ -353,12 +352,12 @@ pub(crate) async fn refresh_oauth_token(
     })
 }
 
-/// Record, inside the refresh's own transaction, that the provider refused
-/// the refresh token of `expected`. Conditional on that credential still being
+/// Record that the refresh token of `expected` cannot safely be used again.
+/// Conditional on that credential still being
 /// stored: a reconnect that landed while the provider answered is never
 /// flagged, and this request then simply falls back like any failed refresh.
-/// If the flag cannot be written the refusal is still true for this request.
-async fn flag_refused(
+/// If the flag cannot be written reconnect is still needed for this request.
+async fn flag_needs_reconnect(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     connection_id: &str,
     provider: &str,
@@ -371,15 +370,14 @@ async fn flag_refused(
             }
             warn!(
                 connection_id,
-                provider, "refresh token refused for good; connection needs reconnect"
+                provider, "refresh token unusable; connection needs reconnect"
             );
             RefreshOutcome::NeedsReconnect
         }
         Ok(false) => {
             debug!(
                 connection_id,
-                provider,
-                "refresh token refused, but the credential changed meanwhile; not flagging"
+                provider, "credential changed during refresh; not flagging"
             );
             RefreshOutcome::Unavailable
         }
@@ -392,7 +390,7 @@ async fn flag_refused(
 
 /// Record that the provider refused a key-minted credential for good (a
 /// GitHub App installation that is gone, a deleted service-account key, a
-/// rotated client secret), the counterpart of [`flag_refused`] for credentials
+/// rotated client secret), the counterpart of [`flag_needs_reconnect`] for credentials
 /// that re-mint from a long-lived key and so spend nothing under a lock.
 /// Conditional on `expected` (the ciphertext the mint read) still being
 /// stored, so a reconnect that landed meanwhile is never flagged.

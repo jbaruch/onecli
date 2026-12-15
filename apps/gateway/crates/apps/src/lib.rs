@@ -3604,17 +3604,6 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
     resp.json().await.unwrap_or(serde_json::Value::Null)
 }
 
-/// A definite unsuccessful token response, distinct from a lost reply.
-#[derive(Debug)]
-pub struct TraktExchangeRefused;
-
-impl std::fmt::Display for TraktExchangeRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Trakt refused the token exchange")
-    }
-}
-impl std::error::Error for TraktExchangeRefused {}
-
 /// Only verify a rotated bearer once it is recoverable. Never release it on
 /// a mismatch, a malformed profile, a redirect, or a transient failure.
 pub async fn verify_trakt_account(
@@ -3818,9 +3807,6 @@ pub async fn refresh_access_token(
                 return Err(anyhow::Error::new(CredentialRevoked {
                     detail: format!("token refresh ({status}): invalid_grant"),
                 }));
-            }
-            if trakt {
-                return Err(TraktExchangeRefused.into());
             }
             return Err(invalid());
         }

@@ -38,6 +38,7 @@ struct Provider {
     /// Answer every exchange with a transient 503, whatever the token.
     outage: Mutex<bool>,
     bad_profile: Mutex<bool>,
+    after_spend: Mutex<Option<axum::http::StatusCode>>,
 }
 
 impl Provider {
@@ -104,6 +105,9 @@ async fn rotate(
     spent.insert(presented);
     let next = format!("rt-{n}");
     *live = Some(next.clone());
+    if let Some(status) = *p.after_spend.lock().unwrap() {
+        return (status, Json(json!({})));
+    }
     (
         axum::http::StatusCode::OK,
         Json(json!({
@@ -430,6 +434,82 @@ async fn provider_asked(provider: &Provider) {
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
+fn trakt_credentials() -> Value {
+    json!({
+        "access_token": "at-0",
+        "refresh_token": "rt-0",
+        "expires_at": 1,
+        "client_id": "test-client",
+        "client_secret": "test-secret",
+        "redirect_uri": "http://localhost",
+        "trakt_user_uuid": "test-account",
+    })
+}
+
+async fn check_trakt_exchange_failure(after_spend: Option<axum::http::StatusCode>) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let a = instance(Duration::from_secs(20)).await;
+    let b = instance(Duration::from_secs(20)).await;
+    let world = World::seed(pool.clone(), &a).await;
+    let original = trakt_credentials();
+    world.reconnect(&a, &original).await;
+    let provider = Provider::with_live(if after_spend.is_some() {
+        "rt-0"
+    } else {
+        "other"
+    });
+    *provider.after_spend.lock().unwrap() = after_spend;
+    let config = trakt_config(Arc::clone(&provider)).await;
+    let refresh = || OAuthRefresh {
+        provider: "trakt",
+        ..world.refresh(config)
+    };
+    let outcome = refresh_oauth_token(&a, refresh()).await;
+    if after_spend.is_some() {
+        assert_eq!(provider.live.lock().unwrap().as_deref(), Some("rt-1"));
+    }
+    let retry = refresh_oauth_token(&b, refresh()).await;
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(outcome, RefreshOutcome::NeedsReconnect);
+    assert_eq!(retry, RefreshOutcome::NeedsReconnect);
+    assert!(world.flagged().await);
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM trakt_rotations WHERE connection_id=$1 AND pair IS NULL)",
+    )
+    .bind(&world.connection_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, after_spend.is_some());
+    if reserved {
+        // Even clearing the flag by reimporting the same token cannot replay it.
+        world.reconnect(&b, &original).await;
+        assert_eq!(
+            refresh_oauth_token(&b, refresh()).await,
+            RefreshOutcome::NeedsReconnect
+        );
+        assert!(world.flagged().await);
+        assert_eq!(provider.calls(), 1);
+    }
+}
+
+#[tokio::test]
+async fn trakt_exchange_502_after_consumption() {
+    check_trakt_exchange_failure(Some(axum::http::StatusCode::BAD_GATEWAY)).await;
+}
+
+#[tokio::test]
+async fn trakt_exchange_504_after_consumption() {
+    check_trakt_exchange_failure(Some(axum::http::StatusCode::GATEWAY_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn trakt_exchange_invalid_grant_releases_reservation() {
+    check_trakt_exchange_failure(None).await;
+}
+
 #[tokio::test]
 async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
     let Some(pool) = test_pool().await else {
@@ -447,15 +527,7 @@ async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
         let working = instance(Duration::from_secs(20)).await;
         let mut gateway = instance(Duration::from_secs(20)).await;
         let world = World::seed(pool.clone(), &working).await;
-        let original = json!({
-            "access_token": "at-0",
-            "refresh_token": "rt-0",
-            "expires_at": 1,
-            "client_id": "test-client",
-            "client_secret": "test-secret",
-            "redirect_uri": "http://localhost",
-            "trakt_user_uuid": "test-account",
-        });
+        let original = trakt_credentials();
         world.reconnect(&working, &original).await;
         if failure == Some("encrypt") {
             sqlx::query(
