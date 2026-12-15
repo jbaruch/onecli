@@ -37,6 +37,7 @@ struct Provider {
     delay: Mutex<Duration>,
     /// Answer every exchange with a transient 503, whatever the token.
     outage: Mutex<bool>,
+    bad_profile: Mutex<bool>,
 }
 
 impl Provider {
@@ -160,7 +161,12 @@ async fn trakt_config(provider: Arc<Provider>) -> &'static apps::RefreshConfig {
         )
         .route(
             "/users/settings",
-            get(|| async { Json(json!({"user": {"ids": {"uuid": "test-account"}}})) }),
+            get(|State(p): State<Arc<Provider>>| async move {
+                if *p.bad_profile.lock().unwrap() {
+                    return Json(json!({}));
+                }
+                Json(json!({"user": {"ids": {"uuid": "test-account"}}}))
+            }),
         )
         .with_state(provider);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -430,7 +436,14 @@ async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
         return;
     };
 
-    for failure in [None, Some("encrypt"), Some("update"), Some("commit")] {
+    for failure in [
+        None,
+        Some("journal"),
+        Some("verify"),
+        Some("encrypt"),
+        Some("update"),
+        Some("commit"),
+    ] {
         let working = instance(Duration::from_secs(20)).await;
         let mut gateway = instance(Duration::from_secs(20)).await;
         let world = World::seed(pool.clone(), &working).await;
@@ -486,8 +499,21 @@ async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
             .unwrap();
         }
 
+        if failure == Some("journal") {
+            // Sequence increments survive rollback. Reject only the first
+            // journal commit, after Trakt has issued the pair.
+            sqlx::raw_sql(&format!(
+                "CREATE SEQUENCE {trigger};
+                 CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN IF nextval('{trigger}') = 1 THEN RAISE EXCEPTION 'retry'; END IF; RETURN NEW; END; $$;
+                 CREATE CONSTRAINT TRIGGER {trigger} AFTER UPDATE ON trakt_rotations
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.connection_id = '{}')
+                 EXECUTE FUNCTION {trigger}()", world.connection_id
+            )).execute(&pool).await.unwrap();
+        }
         let before = stored_ciphertext(&world).await;
         let provider = Provider::with_live("rt-0");
+        *provider.bad_profile.lock().unwrap() = failure == Some("verify");
         let config = trakt_config(Arc::clone(&provider)).await;
         let outcome = refresh_oauth_token(
             &gateway,
@@ -505,17 +531,48 @@ async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
                 .unwrap();
         }
 
-        assert_eq!(provider.calls(), 1, "{failure:?}");
+        if failure == Some("encrypt") {
+            assert_eq!(outcome, RefreshOutcome::PersistenceFailed);
+            assert_eq!(provider.calls(), 0, "no key, no spend");
+            continue;
+        }
         assert_eq!(provider.live.lock().unwrap().as_deref(), Some("rt-1"));
-        if failure.is_some() {
-            assert_eq!(outcome, RefreshOutcome::PersistenceFailed, "{failure:?}");
-            assert_eq!(stored_ciphertext(&world).await, before, "{failure:?}");
+        if failure == Some("journal") {
+            sqlx::raw_sql(&format!(
+                "DROP FUNCTION {trigger}() CASCADE; DROP SEQUENCE {trigger}"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        if matches!(failure, Some("verify" | "update" | "commit")) {
+            assert_eq!(
+                outcome,
+                if failure == Some("verify") {
+                    RefreshOutcome::Unavailable
+                } else {
+                    RefreshOutcome::PersistenceFailed
+                }
+            );
+            assert_eq!(stored_ciphertext(&world).await, before);
+            *provider.bad_profile.lock().unwrap() = false;
+            // A different gateway must recover without another exchange.
+            let retry = refresh_oauth_token(
+                &working,
+                OAuthRefresh {
+                    provider: "trakt",
+                    ..world.refresh(config)
+                },
+            )
+            .await;
+            assert_eq!(token(&retry), Some("at-1"), "{failure:?}");
         } else {
             assert_eq!(token(&outcome), Some("at-1"));
-            let stored = world.stored(&working).await.unwrap();
-            assert_eq!(stored["access_token"], "at-1");
-            assert_eq!(stored["refresh_token"], "rt-1");
         }
+        assert_eq!(provider.calls(), 1, "{failure:?}");
+        let stored = world.stored(&working).await.unwrap();
+        assert_eq!(stored["access_token"], "at-1");
+        assert_eq!(stored["refresh_token"], "rt-1");
     }
 }
 

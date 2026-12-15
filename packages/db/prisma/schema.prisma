@@ -1063,7 +1063,18 @@ model OnboardingSurvey {
 
 // ── App connections ──────────────────────────────────────────────────────
 
+model TraktRotation {
+  connectionId String        @id @map("connection_id")
+  connection   AppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  generation   String
+  wrappedKey   String        @map("wrapped_key")
+  pair         String?
+
+  @@map("trakt_rotations")
+}
+
 model AppConnection {
+  traktRotation      TraktRotation?
   id                 String               @id @default(uuid())
   scope              String               @default("workspace") // "workspace" | "organization"
   workspaceId        String?              @map("vault_id")

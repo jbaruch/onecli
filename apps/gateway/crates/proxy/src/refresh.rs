@@ -46,6 +46,8 @@ use tracing::{debug, warn};
 use crate::connect::{PolicyEngine, PolicyEngineExt as _};
 use crypto::owners;
 
+mod trakt;
+
 /// The pieces of an OAuth refresh the caller has already resolved.
 pub(crate) struct OAuthRefresh<'a> {
     pub connection_id: &'a str,
@@ -241,6 +243,7 @@ pub(crate) async fn refresh_oauth_token(
     // the transaction, so the lock is held until the result is stored, and a
     // shutdown guard, so the drain waits for it rather than exiting between
     // the provider minting a pair and the database storing it.
+    let pool = engine.pool.clone();
     let crypto = Arc::clone(&engine.crypto);
     let connection_id = refresh.connection_id.to_string();
     let provider = refresh.provider.to_string();
@@ -254,18 +257,32 @@ pub(crate) async fn refresh_oauth_token(
             Some((id, secret)) => (Some(id.as_str()), Some(secret.as_str())),
             None => (None, None),
         };
-        let (access_token, expires_at, rotated) = match apps::refresh_access_token(
-            config,
-            &refresh_token,
-            byoc_id,
-            byoc_secret,
-            &current,
-        )
-        .await
-        {
+        let result = if requires_persistence {
+            trakt::rotate(
+                &pool,
+                &crypto,
+                &owner_org_id,
+                &connection_id,
+                config,
+                &current,
+                &refresh_token,
+            )
+            .await
+        } else {
+            apps::refresh_access_token(config, &refresh_token, byoc_id, byoc_secret, &current).await
+        };
+        let (access_token, expires_at, rotated) = match result {
             Ok(minted) => minted,
             Err(e) if e.is::<apps::CredentialRevoked>() => {
                 return flag_refused(tx, &connection_id, &provider, &stored).await;
+            }
+            Err(e) if e.is::<apps::TraktExchangeRefused>() => return RefreshOutcome::Unavailable,
+            Err(_) if requires_persistence => {
+                warn!(
+                    connection_id,
+                    "Trakt rotation unavailable; check recovery state"
+                );
+                return RefreshOutcome::PersistenceFailed;
             }
             Err(e) => {
                 debug!(provider = %provider, error = ?e, "token refresh failed");
@@ -273,6 +290,14 @@ pub(crate) async fn refresh_oauth_token(
             }
         };
 
+        if requires_persistence
+            && (expires_at < now_secs()
+                || apps::verify_trakt_account(config, &current, &access_token)
+                    .await
+                    .is_err())
+        {
+            return RefreshOutcome::Unavailable;
+        }
         let mut next = current;
         next["access_token"] = Value::String(access_token.clone());
         next["expires_at"] = serde_json::json!(expires_at);
@@ -289,11 +314,20 @@ pub(crate) async fn refresh_oauth_token(
             &next,
         )
         .await;
-        if requires_persistence && !persisted {
-            return RefreshOutcome::PersistenceFailed;
+        if requires_persistence {
+            // Promotion and removal of the recovery copy must commit together.
+            if !persisted
+                || !matches!(
+                    sqlx::query("DELETE FROM trakt_rotations WHERE connection_id=$1")
+                        .bind(&connection_id).execute(&mut *tx).await,
+                    Ok(result) if result.rows_affected() == 1
+                )
+            {
+                return RefreshOutcome::PersistenceFailed;
+            }
         }
         if let Err(e) = tx.commit().await {
-            warn!(provider = %provider, error = %e, "token refresh: commit failed; the new token is not stored");
+            warn!(provider = %provider, error = %e, "token refresh: credential commit failed; withholding Trakt bearer");
             if requires_persistence {
                 return RefreshOutcome::PersistenceFailed;
             }
@@ -304,7 +338,16 @@ pub(crate) async fn refresh_oauth_token(
         }
     });
 
-    spend.await.unwrap_or_else(|e| {
+    // Bound the request even if a journal retry has to outlive it.
+    let result = if requires_persistence {
+        match tokio::time::timeout(std::time::Duration::from_secs(40), spend).await {
+            Ok(outcome) => outcome,
+            Err(_) => return RefreshOutcome::PersistenceFailed,
+        }
+    } else {
+        spend.await
+    };
+    result.unwrap_or_else(|e| {
         warn!(error = %e, "token refresh task failed");
         RefreshOutcome::Unavailable
     })

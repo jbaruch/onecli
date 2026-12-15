@@ -3604,6 +3604,59 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
     resp.json().await.unwrap_or(serde_json::Value::Null)
 }
 
+/// A definite unsuccessful token response, distinct from a lost reply.
+#[derive(Debug)]
+pub struct TraktExchangeRefused;
+
+impl std::fmt::Display for TraktExchangeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Trakt refused the token exchange")
+    }
+}
+impl std::error::Error for TraktExchangeRefused {}
+
+/// Only verify a rotated bearer once it is recoverable. Never release it on
+/// a mismatch, a malformed profile, a redirect, or a transient failure.
+pub async fn verify_trakt_account(
+    config: &RefreshConfig,
+    creds: &serde_json::Value,
+    access: &str,
+) -> anyhow::Result<()> {
+    let token_url = config
+        .endpoint_for_connection(creds)
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt endpoint"))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let expected = creds["trakt_user_uuid"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt identity"))?;
+    let client_id = creds["client_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt client"))?;
+    let settings = reqwest::Url::parse(&token_url)?.join("/users/settings")?;
+    let failed = || anyhow::anyhow!("Trakt account verification failed; reconnect");
+    let profile = client
+        .get(settings)
+        .bearer_auth(access)
+        .header("trakt-api-key", client_id)
+        .header("trakt-api-version", "2")
+        .header("content-type", "application/json")
+        .header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT)
+        .timeout(REFRESH_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| failed())?;
+    if !profile.status().is_success()
+        || token_endpoint_body(profile).await["user"]["ids"]["uuid"].as_str() != Some(expected)
+    {
+        return Err(failed());
+    }
+
+    Ok(())
+}
+
 /// Refresh an expired access token using the provider's token endpoint.
 /// Returns (new_access_token, expires_at, optional_new_refresh_token).
 ///
@@ -3684,7 +3737,6 @@ pub async fn refresh_access_token(
         req = req.header("authorization", format!("Basic {encoded}"));
     }
 
-    let mut trakt_account = None;
     let req = match (&config.body_format, &config.client_auth) {
         (TokenBodyFormat::Form, ClientCredentialMethod::Body) => req.form(&[
             ("client_id", client_id.as_str()),
@@ -3706,11 +3758,10 @@ pub async fn refresh_access_token(
                     .ok_or_else(|| {
                         anyhow::anyhow!("Trakt connection lacks its registered redirect URI")
                     })?;
-                let uuid = creds["trakt_user_uuid"]
+                creds["trakt_user_uuid"]
                     .as_str()
                     .filter(|uuid| !uuid.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("Trakt account identity missing; reconnect"))?;
-                trakt_account = Some(uuid);
                 body["redirect_uri"] = redirect_uri.into();
             }
             if let Some(lifetimes) = config.requested_lifetimes {
@@ -3768,6 +3819,9 @@ pub async fn refresh_access_token(
                     detail: format!("token refresh ({status}): invalid_grant"),
                 }));
             }
+            if trakt {
+                return Err(TraktExchangeRefused.into());
+            }
             return Err(invalid());
         }
         if let Some(kind) = body.get("token_type") {
@@ -3807,29 +3861,6 @@ pub async fn refresh_access_token(
                 )
             })
             .ok_or_else(invalid)?;
-        if let Some(expected) = trakt_account {
-            // The imported refresh token may belong to a different account
-            // under the same client. Never release that bearer to the proxy.
-            let settings = reqwest::Url::parse(&token_url)?.join("/users/settings")?;
-            let failed = || anyhow::anyhow!("Trakt account verification failed; reconnect");
-            let profile = client
-                .get(settings)
-                .bearer_auth(access)
-                .header("trakt-api-key", &client_id)
-                .header("trakt-api-version", "2")
-                .header("content-type", "application/json")
-                .header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT)
-                .timeout(REFRESH_REQUEST_TIMEOUT)
-                .send()
-                .await
-                .map_err(|_| failed())?;
-            if !profile.status().is_success()
-                || token_endpoint_body(profile).await["user"]["ids"]["uuid"].as_str()
-                    != Some(expected)
-            {
-                return Err(failed());
-            }
-        }
         return Ok((access.to_string(), expiry, Some(rotated.to_string())));
     }
 
@@ -4409,7 +4440,10 @@ mod tests {
             "/drive/*"
         );
         // Dedicated subdomains use wildcard
-        assert_eq!(path_pattern_for("gmail", "gmail.googleapis.com"), "/gmail/*");
+        assert_eq!(
+            path_pattern_for("gmail", "gmail.googleapis.com"),
+            "/gmail/*"
+        );
         assert_eq!(path_pattern_for("github", "api.github.com"), "*");
     }
 
@@ -8576,7 +8610,13 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 &credentials,
             )
             .await;
-            assert_eq!(result.is_ok(), succeeds);
+            let verified = match result {
+                Ok((access, _, _)) => verify_trakt_account(&config, &credentials, &access)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(verified, succeeds);
             let requests = seen.lock().unwrap();
             assert_eq!(requests.len(), if body == pair { 2 } else { 1 });
             assert_eq!(
