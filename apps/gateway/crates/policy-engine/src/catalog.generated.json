@@ -4125,7 +4125,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/drafts"
+        "/gmail/v1/users/*/drafts",
+        "/upload/gmail/v1/users/*/drafts"
       ],
       "methods": [
         "POST"
@@ -4202,7 +4203,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/messages/import"
+        "/gmail/v1/users/*/messages/import",
+        "/upload/gmail/v1/users/*/messages/import"
       ],
       "methods": [
         "POST"
@@ -4213,7 +4215,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/messages"
+        "/gmail/v1/users/*/messages",
+        "/upload/gmail/v1/users/*/messages"
       ],
       "methods": [
         "POST"
@@ -4315,7 +4318,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/drafts/send"
+        "/gmail/v1/users/*/drafts/send",
+        "/upload/gmail/v1/users/*/drafts/send"
       ],
       "methods": [
         "POST"
@@ -4326,7 +4330,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/messages/send"
+        "/gmail/v1/users/*/messages/send",
+        "/upload/gmail/v1/users/*/messages/send"
       ],
       "methods": [
         "POST"
@@ -4385,7 +4390,8 @@
         "gmail.googleapis.com"
       ],
       "paths": [
-        "/gmail/v1/users/*/drafts/*"
+        "/gmail/v1/users/*/drafts/*",
+        "/upload/gmail/v1/users/*/drafts/*"
       ],
       "methods": [
         "PUT"

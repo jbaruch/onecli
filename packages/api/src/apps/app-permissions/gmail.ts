@@ -109,6 +109,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Send email on your behalf",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/messages/send",
+          aliasPatterns: ["/upload/gmail/v1/users/*/messages/send"],
           method: "POST",
         },
         {
@@ -117,6 +118,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Create a new draft email",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/drafts",
+          aliasPatterns: ["/upload/gmail/v1/users/*/drafts"],
           method: "POST",
         },
         {
@@ -125,6 +127,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Send an existing draft email",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/drafts/send",
+          aliasPatterns: ["/upload/gmail/v1/users/*/drafts/send"],
           method: "POST",
         },
         {
@@ -203,6 +206,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Insert a raw message directly into the mailbox",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/messages",
+          aliasPatterns: ["/upload/gmail/v1/users/*/messages"],
           method: "POST",
         },
         {
@@ -211,6 +215,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Import a raw message into the mailbox (as if received)",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/messages/import",
+          aliasPatterns: ["/upload/gmail/v1/users/*/messages/import"],
           method: "POST",
         },
         {
@@ -254,6 +259,7 @@ export const gmailPermissions: AppPermissionDefinition = {
           description: "Replace the content of an existing draft",
           hostPattern: "gmail.googleapis.com",
           pathPattern: "/gmail/v1/users/*/drafts/*",
+          aliasPatterns: ["/upload/gmail/v1/users/*/drafts/*"],
           method: "PUT",
         },
       ],
