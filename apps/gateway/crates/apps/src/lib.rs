@@ -966,6 +966,13 @@ static APP_PROVIDERS: &[AppProvider] = &[
                 intercept: false,
                 credential_host_field: None,
             },
+            HostRule {
+                pattern: HostPattern::Exact("gmail.googleapis.com"),
+                path_prefix: Some("/upload/gmail/v1/"),
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
             // Legacy endpoint — some clients still use www.googleapis.com/gmail/
             HostRule {
                 pattern: HostPattern::Exact("www.googleapis.com"),
@@ -4596,6 +4603,28 @@ mod tests {
     }
 
     #[test]
+    fn gmail_upload_send_uses_bearer() {
+        let host = "gmail.googleapis.com";
+        let path = "/upload/gmail/v1/users/me/messages/send?uploadType=multipart";
+        let rules = build_app_injection_rules("gmail", host, "fixture");
+        let (_, injections) = rules
+            .iter()
+            .find(|(pattern, _)| inject::path_matches(path, pattern))
+            .expect("Gmail attachment send");
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer fixture".to_string().into(),
+            }
+        );
+        assert_eq!(
+            provider_for_host_and_path(host, path),
+            Some(("gmail", "Gmail"))
+        );
+    }
+
+    #[test]
     fn gmail_matches_www_googleapis() {
         // Gmail claims www.googleapis.com (with /gmail/ path prefix)
         let injections = build_app_injections("gmail", "www.googleapis.com", "ya29.test");
@@ -4626,11 +4655,14 @@ mod tests {
             ("google-calendar", "www.googleapis.com", "calendar"),
         ] {
             let rules = build_app_injection_rules(provider, host, "fixture");
-            assert_eq!(rules.len(), 1);
-            assert_eq!(rules[0].0, format!("/{service}/*"));
+            assert!(rules
+                .iter()
+                .any(|(pattern, _)| pattern == &format!("/{service}/*")));
             for suffix in ["", "/", "/v1", "/v3?alt=json"] {
                 let path = format!("/batch/{service}{suffix}");
-                assert!(!inject::path_matches(&path, &rules[0].0));
+                assert!(!rules
+                    .iter()
+                    .any(|(pattern, _)| inject::path_matches(&path, pattern)));
                 assert_eq!(provider_for_host_and_path(host, &path), None);
             }
         }
