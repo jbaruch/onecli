@@ -76,13 +76,11 @@ const targetMatches = (
       );
     case "app":
       // NO tools = the WHOLE app (the dialog's "All connections" and an
-      // empty-tools resolved `connection` target): host-only against every
-      // catalog tool host of the provider — any path/method, conditions ignored
-      // — the `secret` mirror (`catalog.rs::app_target_matches`, empty-tools
-      // branch). Named tools = the fan-out (honors path/method/conditions). The
+      // empty-tools resolved `connection` target). Named tools also honor
+      // path, method and conditions. The
       // `connectionScope` is injection-only either way (never affects matching).
       if (target.tools.length === 0) {
-        return providerHostMatches(request.host, target.provider);
+        return providerHostMatches(request.host, target.provider, request.path);
       }
       return appTargetMatches(
         request,
@@ -108,7 +106,7 @@ const targetMatches = (
       }
       if (target.tools.length === 0) {
         if (!methodAllows(target.method, request.method)) return false;
-        return providerHostMatches(request.host, provider);
+        return providerHostMatches(request.host, provider, request.path);
       }
       return appTargetMatches(request, provider, target.tools, rule.conditions);
     }

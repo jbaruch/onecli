@@ -1,0 +1,217 @@
+[
+  {
+    "name": "shared-tied",
+    "before": [
+      {
+        "action": "block",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      }
+    ],
+    "after": [
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t2",
+            "appTools": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "shared-untied",
+    "before": [
+      {
+        "action": "block",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      }
+    ],
+    "after": [
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t2",
+            "appTools": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "disjoint-tied",
+    "before": [
+      {
+        "action": "block",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      }
+    ],
+    "after": [
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": ["write_sync"]
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      },
+      {
+        "action": "allow",
+        "requireApproval": true,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t2",
+            "appTools": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "identical-tied",
+    "before": [
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      }
+    ],
+    "after": [
+      {
+        "action": "allow",
+        "requireApproval": false,
+        "targets": [
+          {
+            "kind": "connection",
+            "appConnectionId": "t1",
+            "appTools": []
+          }
+        ]
+      }
+    ]
+  }
+]

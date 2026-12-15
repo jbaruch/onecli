@@ -250,6 +250,8 @@ const HELD = new Set([
   // never claimed. Holding it keeps that a deliberate choice for an API
   // that moves money, not an inherited one.
   "stripe",
+  // The read_all tool covers Trakt GETs; unlisted requests use the service level.
+  "trakt",
   // `unlisted: "block"`: the database front door judges every statement as
   // one of the catalog's three requests, so no unlisted request exists.
   "postgres",

@@ -1,0 +1,213 @@
+import { audit, gate } from "./vault-gate";
+import { readFileSync, writeFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import {
+  planOrganization,
+  type MoveRule,
+  type MoveTarget,
+  type OrganizationInput,
+} from "./plan";
+
+// Rehearsal: Trakt connections (each linked to the workspace's OAuth config,
+// so tiedToWorkspace=true per load.ts) with grants held by distinct agent groups.
+const conn = (id: string, tools: string[] = []): MoveTarget => ({
+  kind: "connection",
+  appProvider: "trakt",
+  appTools: tools,
+  appConnectionScope: null,
+  appConnectionId: id,
+  secretId: null,
+  secretScope: null,
+  hostPattern: null,
+  pathPattern: null,
+  method: null,
+});
+const g = (
+  id: string,
+  agentId: string,
+  priority: number,
+  targets: MoveTarget[],
+  over: Partial<MoveRule> = {},
+): MoveRule => ({
+  id,
+  logicalId: `${id}-l`,
+  scope: "workspace",
+  workspaceId: "ws",
+  priority,
+  isDefault: false,
+  enabled: true,
+  source: "grant",
+  name: id,
+  description: null,
+  action: "allow",
+  rateLimit: null,
+  rateLimitWindow: null,
+  requireApproval: false,
+  conditions: null,
+  identities: [{ agentId, userId: null, groupId: null, profileId: null }],
+  targets,
+  ...over,
+});
+const agent = (id: string, at: number) => ({
+  id,
+  name: id,
+  createdAt: new Date(at),
+  hasProfile: false,
+});
+const input = (rules: MoveRule[], tied: boolean): OrganizationInput => ({
+  workspaceNames: ["Team"],
+  organizationId: "org",
+  linkedWorkspaceIds: [],
+  organizationRules: [],
+  organizationDraft: [],
+  vaultsWithRowless: [],
+  settledVaults: [],
+  organizationItems: [],
+  workspaces: [
+    {
+      id: "ws",
+      name: "Team",
+      agents: [agent("a", 1), agent("b", 2)],
+      draft: rules,
+      published: rules,
+      borrowedFromElsewhere: [],
+      items: ["t1", "t2", "t3"].map((id) => ({
+        id,
+        kind: "app_connection" as const,
+        tiedToWorkspace: tied,
+      })),
+      apiKeyIds: [],
+    },
+  ],
+});
+
+const write = g("a1", "a", 1, [conn("t1", ["write_sync"])], {
+  action: "block",
+});
+const aRead = g("a2", "a", 2, [conn("t1")]);
+const bShared = g("b1", "b", 3, [conn("t1")]);
+const bOther = g("b2", "b", 4, [conn("t2")]);
+const cases = [
+  {
+    name: "shared-tied",
+    rules: [write, aRead, bShared, bOther],
+    tied: true,
+    madeAsk: 2,
+  },
+  {
+    name: "shared-untied",
+    rules: [write, aRead, bShared, bOther],
+    tied: false,
+    madeAsk: 2,
+  },
+  {
+    name: "disjoint-tied",
+    rules: [write, aRead, bOther],
+    tied: true,
+    madeAsk: 3,
+  },
+  { name: "identical-tied", rules: [aRead, bShared], tied: true, madeAsk: 0 },
+];
+
+it("replays the v3.1.0 planner and verifies the gateway rehearsal fixture", () => {
+  const fixture = cases.map(({ name, rules, tied, madeAsk }) => {
+    const plan = planOrganization(input(rules, tied));
+    expect(plan.refusals).toEqual([]);
+    expect(plan.moves).toHaveLength(1);
+    const move = plan.moves[0]!;
+    expect(move.splits).toEqual([]);
+    expect(move.merged).toBe(madeAsk > 0);
+    expect(move.permissionsMadeAsk).toBe(madeAsk);
+    const row = ({
+      action,
+      requireApproval,
+      targets,
+    }: Pick<MoveRule, "action" | "requireApproval" | "targets">) => ({
+      action,
+      requireApproval,
+      targets: targets.map(({ kind, appConnectionId, appTools }) => ({
+        kind,
+        appConnectionId,
+        appTools,
+      })),
+    });
+    return {
+      name,
+      before: rules
+        .filter((rule) => rule.identities.some((id) => id.agentId === "a"))
+        .map(row),
+      after: move.permissions.map(row),
+    };
+  });
+  const path = process.env.TRAKT_REHEARSAL_FIXTURE;
+  if (!path)
+    throw new Error(
+      "Set TRAKT_REHEARSAL_FIXTURE to the checked-in JSON fixture",
+    );
+  if (process.env.UPDATE_TRAKT_REHEARSAL_FIXTURE === "1") {
+    writeFileSync(path, JSON.stringify(fixture, null, 2) + "\n");
+  } else {
+    expect(fixture).toEqual(JSON.parse(readFileSync(path, "utf8")));
+  }
+});
+
+it("stops for every weakened block and binds owner acceptance to the report", () => {
+  for (const { rules, tied, madeAsk } of cases) {
+    const report = audit(input(rules, tied));
+    const result = gate([report]);
+    expect(result.pass).toBe(madeAsk === 0);
+    if (madeAsk) {
+      const block = report.changes.find(
+        (c) => "sources" in c && c.sources.some((s) => s.id === "a1"),
+      );
+      expect(block?.after[0]).toMatchObject({
+        action: "allow",
+        requireApproval: true,
+      });
+      expect(gate([report], result.digest).pass).toBe(true);
+      expect(gate([report], "stale").pass).toBe(false);
+    }
+  }
+  expect(gate([]).pass).toBe(false);
+});
+
+it("lists both sources even when a block and allow collapse to one ask", () => {
+  const other = g("b3", "b", 5, [conn("t1", ["write_sync"])]);
+  const report = audit(input([write, other], true));
+  expect(report.refusals).toEqual([]);
+  expect(
+    report.changes
+      .flatMap((c) => ("sources" in c ? c.sources.map((s) => s.id) : []))
+      .sort(),
+  ).toEqual(["a1", "b3"]);
+  expect(gate([report]).pass).toBe(false);
+});
+
+it("flags a block moved behind an overlapping allow by the merge", () => {
+  const allow = [conn("t1", ["write_sync"])];
+  const block = [conn("t1", ["write_sync", "read_all"])];
+  const data = input(
+    [
+      g("a1", "a", 1, allow),
+      g("a2", "a", 2, block, { action: "block" }),
+      g("b1", "b", 3, block, { action: "block" }),
+      g("b2", "b", 4, allow),
+    ],
+    true,
+  );
+  // Storage order and published row IDs must not decide precedence.
+  const workspace = data.workspaces[0]!;
+  workspace.published = workspace.draft
+    .map((r) => ({ ...r, id: `published-${r.id}` }))
+    .reverse();
+  const report = audit(data);
+  expect(report.refusals).toEqual([]);
+  expect(gate([report]).pass).toBe(false);
+  expect(report.changes).toMatchObject([
+    {
+      agent: "b",
+      before: [{ action: "block" }, { action: "allow" }],
+      after: [{ action: "allow" }, { action: "block" }],
+    },
+  ]);
+});

@@ -2,7 +2,11 @@ import { db, Prisma } from "@onecli/db";
 import { createPrivateKey, randomUUID } from "node:crypto";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { getCrypto } from "../providers";
-import { ciphertextOwner, scopedOwner } from "../lib/ciphertext-owners";
+import {
+  ciphertextOwner,
+  ownerOrgId,
+  scopedOwner,
+} from "../lib/ciphertext-owners";
 import { ServiceError } from "./errors";
 import type { TenantScope } from "./tenant-scope";
 import type { CiphertextOwner } from "../lib/crypto-types";
@@ -222,6 +226,104 @@ export const createConnection = async (
   });
 };
 
+// Only the import path supplies a provider-verified UUID. Never let a caller
+// choose the row whose grants survive a reimport.
+export const importTraktConnection = async (
+  scope: TenantScope,
+  credentials: Record<string, unknown>,
+  options: NonNullable<Parameters<typeof createConnection>[3]>,
+  beforeCreate?: () => Promise<unknown>,
+) =>
+  db.$transaction(async (tx) => {
+    const org = await ownerOrgId(scope, tx);
+    const uuid = credentials.trakt_user_uuid;
+    if (typeof uuid !== "string" || !uuid) {
+      throw new ServiceError("UNPROCESSABLE", "Missing Trakt account identity");
+    }
+    // Serialize even the first import, when there is no row to lock yet.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"trakt-import:" + org}, 0))`;
+    const rows = await tx.appConnection.findMany({
+      where: {
+        deletedAt: null,
+        provider: "trakt",
+        OR: [
+          { scope: "organization", organizationId: org },
+          { scope: "workspace", workspace: { organizationId: org } },
+        ],
+      },
+      select: {
+        id: true,
+        scope: true,
+        workspaceId: true,
+        credentials: true,
+        label: true,
+        metadata: true,
+      },
+    });
+    let match: (typeof rows)[number] | undefined;
+    for (const row of rows) {
+      if (!row.credentials) continue;
+      const owner = ciphertextOwner("appConnection", org, row.id);
+      const prior = JSON.parse(
+        await getCrypto().decrypt(row.credentials, owner),
+      );
+      if (!prior.trakt_user_uuid) {
+        throw new ServiceError(
+          "CONFLICT",
+          "Migrate the unbound Trakt connection first.",
+        );
+      }
+      if (prior.trakt_user_uuid !== uuid) continue;
+      if (
+        match ||
+        row.scope !== scopeCreate(scope).scope ||
+        (row.workspaceId ?? undefined) !== scope.workspaceId
+      ) {
+        throw new ServiceError(
+          "CONFLICT",
+          "Resolve existing Trakt ownership before importing.",
+        );
+      }
+      match = row;
+    }
+    if (!match) {
+      await beforeCreate?.();
+      const connection = await createConnection(
+        scope,
+        "trakt",
+        credentials,
+        { ...options, appDefault: null },
+        tx,
+      );
+      return { connection, created: connection };
+    }
+    // Use the gateway's lock and compare the ciphertext we inspected. A
+    // rotation overlapping this import must never be overwritten silently.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"app-connection-refresh:" + match.id}, 0))`;
+    const connection = await tx.appConnection.update({
+      where: {
+        ...scopeOwnership(scope, match.id),
+        deletedAt: null,
+        credentials: match.credentials,
+      },
+      data: {
+        credentials: await getCrypto().encrypt(
+          JSON.stringify(credentials),
+          ciphertextOwner("appConnection", org, match.id),
+        ),
+        status: "connected",
+        reauthRequiredAt: null,
+        rotatedAt: new Date(),
+        appConfigId: null,
+        scopes: options.scopes ?? [],
+        label: options.label || reconnectLabel(match, options.metadata),
+        metadata: options.metadata as Prisma.InputJsonValue,
+      },
+      select: { id: true, label: true },
+    });
+    return { connection, created: null };
+  });
+
 export const reconnectConnection = async (
   scope: TenantScope,
   connectionId: string,
@@ -251,6 +353,12 @@ export const reconnectConnection = async (
 
   if (!existing) {
     throw new ServiceError("NOT_FOUND", "Connection not found");
+  }
+  if (existing.provider === "trakt") {
+    throw new ServiceError(
+      "CONFLICT",
+      "Use the Trakt account import to reconnect.",
+    );
   }
   const owner = await scopedOwner(
     "appConnection",

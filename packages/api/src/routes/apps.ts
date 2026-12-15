@@ -54,6 +54,7 @@ import {
 import {
   listConnections,
   createConnection,
+  importTraktConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
@@ -941,7 +942,14 @@ export const appRoutes = () => {
       // agent session changes on either path.
       let created: { id: string; label: string | null } | null = null;
 
-      if (body?.connectionId) {
+      if (provider === "trakt") {
+        ({ connection, created } = await importTraktConnection(
+          { workspaceId },
+          credentials,
+          { ...workspaceConnectionOpts, userId: auth.userId },
+          () => getConnectionHooks().beforeCreate(auth.organizationId),
+        ));
+      } else if (body?.connectionId) {
         connection = await reconnectConnection(
           { workspaceId },
           body.connectionId,
@@ -993,6 +1001,7 @@ export const appRoutes = () => {
       }
 
       if (
+        provider !== "trakt" &&
         activeMethod.type === "credentials_import" &&
         !fields.privateKey &&
         fields.clientId &&

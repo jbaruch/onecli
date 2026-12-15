@@ -1235,3 +1235,145 @@ fn lone_workspace_default_block_attributes_the_workspace() {
         _ => panic!("expected the workspace default to be attributed"),
     }
 }
+
+#[test]
+fn trakt_vault_move_permissions_reject_nonequivalent_plans() {
+    #[derive(serde::Deserialize)]
+    struct Rehearsal {
+        name: String,
+        before: Vec<MigrationRow>,
+        after: Vec<MigrationRow>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MigrationRow {
+        action: String,
+        require_approval: bool,
+        targets: serde_json::Value,
+    }
+
+    let cases: Vec<Rehearsal> = serde_json::from_str(include_str!(
+        "../../../../../docs/migration-rehearsals/trakt-vault-move-fixture.json"
+    ))
+    .unwrap();
+    let providers = db::ConnectionProviders {
+        by_id: ["t1", "t2", "t3"]
+            .into_iter()
+            .map(|id| (id.to_string(), "trakt".to_string()))
+            .collect(),
+    };
+    let rules = |rows: Vec<MigrationRow>, source: &str| {
+        let rows: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| db::PolicyRuleV2Row {
+                id: format!("r{index}"),
+                logical_id: format!("r{index}"),
+                name: format!("r{index}"),
+                source: source.to_string(),
+                priority: i32::try_from(index).unwrap(),
+                is_default: false,
+                action: row.action,
+                rate_limit: None,
+                rate_limit_window: None,
+                require_approval: row.require_approval,
+                conditions: None,
+                identities: sqlx::types::Json(if source == "permission" {
+                    serde_json::from_value(serde_json::json!([{ "profileId": "moved-vault" }]))
+                        .unwrap()
+                } else {
+                    Vec::new()
+                }),
+                targets: sqlx::types::Json(serde_json::from_value(row.targets).unwrap()),
+            })
+            .collect();
+        super::assemble::check_rows(&rows).unwrap();
+        super::assemble::assemble_v2(&[], &rows, &db::SecretHosts::default(), &providers)
+    };
+    let decide = |rules: &[NewRule], id: &str, method: &str, path: &str| {
+        let request = PolicyRequest {
+            host: "api.trakt.tv".to_string(),
+            path: path.to_string(),
+            method: method.to_string(),
+            user_ids: vec![],
+            group_ids: vec![],
+            has_injections: true,
+            is_llm_host: false,
+            winning_connection_id: Some(id.to_string()),
+            profile_id: Some("moved-vault".to_string()),
+            injected_secret_ids: vec![],
+        };
+        evaluate_new(rules, &request, ConditionBody::None)
+    };
+
+    for case in cases {
+        let before = rules(case.before, "grant");
+        let after = rules(case.after, "permission");
+        let (before_write, after_write, after_read, other_account) = match case.name.as_str() {
+            "shared-tied" | "shared-untied" => (
+                Decision::block(),
+                Decision::allow_approval(),
+                Decision::allow(),
+                Decision::allow_approval(),
+            ),
+            "disjoint-tied" => (
+                Decision::block(),
+                Decision::allow_approval(),
+                Decision::allow_approval(),
+                Decision::allow_approval(),
+            ),
+            "identical-tied" => (
+                Decision::allow(),
+                Decision::allow(),
+                Decision::allow(),
+                Decision::allow(),
+            ),
+            name => panic!("unexpected rehearsal {name}"),
+        };
+        assert_eq!(
+            decide(&before, "t1", "POST", "/sync/history"),
+            before_write,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            decide(&after, "t1", "POST", "/sync/history"),
+            after_write,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            decide(&after, "t1", "GET", "/sync/history"),
+            after_read,
+            "{}",
+            case.name
+        );
+        let equivalent = [
+            ("t1", "POST", "/sync/history"),
+            ("t1", "GET", "/sync/history"),
+            ("t2", "POST", "/checkin"),
+            ("t3", "POST", "/checkin"),
+        ]
+        .into_iter()
+        .all(|(id, method, path)| {
+            decide(&before, id, method, path) == decide(&after, id, method, path)
+        });
+        assert_eq!(equivalent, case.name == "identical-tied", "{}", case.name);
+
+        // This endpoint is outside the write_sync tool. The t2 rule asks
+        // for the whole connection and does not hold the sibling t3.
+        assert_eq!(
+            decide(&after, "t2", "POST", "/checkin"),
+            other_account,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            decide(&after, "t3", "POST", "/checkin"),
+            Decision::allow(),
+            "{}",
+            case.name
+        );
+    }
+}

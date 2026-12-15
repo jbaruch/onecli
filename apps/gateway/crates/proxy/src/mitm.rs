@@ -220,6 +220,9 @@ pub async fn mitm(
                                 ctx.workspace_id.as_deref(),
                             ))
                         }
+                        Ok(ResolveResult::CredentialPersistenceFailed(provider)) => {
+                            Ok(response::credential_resolution_failed(&provider))
+                        }
                         // The session ended or ran out inside a connection
                         // that was accepted. Said in so many words, with the
                         // connection closed: a 502 here reads as the
@@ -444,6 +447,7 @@ enum ResolveResult {
     },
     /// The connection serving this request must be reconnected by the user.
     NeedsReconnect(ServiceChoice),
+    CredentialPersistenceFailed(String),
 }
 
 /// A password manager's credential for this tunnel's host, read once at
@@ -635,6 +639,9 @@ async fn resolve_rules(
                     return Ok(ResolveResult::NeedsReconnect(connection));
                 }
                 debug!(host = %hostname, "connection needs reconnect; secret rules serve this path");
+            }
+            Ok(AppConnectionResult::CredentialPersistenceFailed { provider }) => {
+                return Ok(ResolveResult::CredentialPersistenceFailed(provider));
             }
             Ok(AppConnectionResult::NoConnections) => {}
             // Nothing injects, exactly as `NoConnections`; the choices ride

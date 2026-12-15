@@ -1,4 +1,5 @@
 import type { AppDefinition } from "./types";
+import { trakt } from "./trakt";
 // This registry is CLIENT-SAFE: it is imported by client components, so it —
 // and every definition it pulls in — must stay free of Node builtins (OAuth
 // handlers that need them load them lazily via `await import("node:...")`).
@@ -81,6 +82,7 @@ import { tavily } from "./tavily";
 import { zendesk } from "./zendesk";
 
 const staticApps: AppDefinition[] = [
+  trakt,
   salesforce,
   gmail,
   github,

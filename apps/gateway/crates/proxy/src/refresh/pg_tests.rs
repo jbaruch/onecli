@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -37,6 +37,8 @@ struct Provider {
     delay: Mutex<Duration>,
     /// Answer every exchange with a transient 503, whatever the token.
     outage: Mutex<bool>,
+    bad_profile: Mutex<bool>,
+    after_spend: Mutex<Option<axum::http::StatusCode>>,
 }
 
 impl Provider {
@@ -56,6 +58,13 @@ impl Provider {
 async fn token_endpoint(
     State(p): State<Arc<Provider>>,
     Form(form): Form<std::collections::HashMap<String, String>>,
+) -> (axum::http::StatusCode, Json<Value>) {
+    rotate(&p, &form).await
+}
+
+async fn rotate(
+    p: &Provider,
+    form: &std::collections::HashMap<String, String>,
 ) -> (axum::http::StatusCode, Json<Value>) {
     let n = p.calls.fetch_add(1, Ordering::SeqCst) + 1;
     let delay = *p.delay.lock().expect("lock");
@@ -96,6 +105,9 @@ async fn token_endpoint(
     spent.insert(presented);
     let next = format!("rt-{n}");
     *live = Some(next.clone());
+    if let Some(status) = *p.after_spend.lock().unwrap() {
+        return (status, Json(json!({})));
+    }
     (
         axum::http::StatusCode::OK,
         Json(json!({
@@ -139,6 +151,61 @@ fn config(token_url: &'static str) -> &'static apps::RefreshConfig {
         max_lifetime_secs: None,
         stale_token_error_codes: &[],
     }))
+}
+
+async fn trakt_config(provider: Arc<Provider>) -> &'static apps::RefreshConfig {
+    let app = Router::new()
+        .route(
+            "/token",
+            post(
+                |State(p): State<Arc<Provider>>, Json(fields): Json<_>| async move {
+                    rotate(&p, &fields).await
+                },
+            ),
+        )
+        .route(
+            "/users/settings",
+            get(|State(p): State<Arc<Provider>>| async move {
+                if *p.bad_profile.lock().unwrap() {
+                    return Json(json!({}));
+                }
+                Json(json!({"user": {"ids": {"uuid": "test-account"}}}))
+            }),
+        )
+        .with_state(provider);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = Box::leak(format!("http://{addr}/token").into_boxed_str());
+    Box::leak(Box::new(apps::RefreshConfig {
+        endpoint: apps::TokenEndpoint::Fixed {
+            url,
+            alternates: &[],
+        },
+        body_format: apps::TokenBodyFormat::TraktJson,
+        ..*config(url)
+    }))
+}
+
+struct EncryptFailure(Value);
+
+#[async_trait::async_trait]
+impl crypto::EnvelopeCrypto for EncryptFailure {
+    async fn decrypt(&self, _parts: &[&str]) -> anyhow::Result<crypto::Secret> {
+        Ok(crypto::Secret::new(self.0.to_string()))
+    }
+
+    async fn encrypt(&self, _plaintext: &str) -> anyhow::Result<String> {
+        anyhow::bail!("injected encryption failure")
+    }
+
+    async fn seal_v2(
+        &self,
+        _plaintext: &str,
+        _owner: &crypto::CiphertextOwner<'_>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("injected encryption failure")
+    }
 }
 
 // ── Fixtures ─────────────────────────────────────────────────────────────
@@ -366,6 +433,220 @@ async fn provider_asked(provider: &Provider) {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+
+fn trakt_credentials() -> Value {
+    json!({
+        "access_token": "at-0",
+        "refresh_token": "rt-0",
+        "expires_at": 1,
+        "client_id": "test-client",
+        "client_secret": "test-secret",
+        "redirect_uri": "http://localhost",
+        "trakt_user_uuid": "test-account",
+    })
+}
+
+async fn check_trakt_exchange_failure(after_spend: Option<axum::http::StatusCode>) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let a = instance(Duration::from_secs(20)).await;
+    let b = instance(Duration::from_secs(20)).await;
+    let world = World::seed(pool.clone(), &a).await;
+    let original = trakt_credentials();
+    world.reconnect(&a, &original).await;
+    let provider = Provider::with_live(if after_spend.is_some() {
+        "rt-0"
+    } else {
+        "other"
+    });
+    *provider.after_spend.lock().unwrap() = after_spend;
+    let config = trakt_config(Arc::clone(&provider)).await;
+    let refresh = || OAuthRefresh {
+        provider: "trakt",
+        ..world.refresh(config)
+    };
+    let outcome = refresh_oauth_token(&a, refresh()).await;
+    if after_spend.is_some() {
+        assert_eq!(provider.live.lock().unwrap().as_deref(), Some("rt-1"));
+    }
+    let retry = refresh_oauth_token(&b, refresh()).await;
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(outcome, RefreshOutcome::NeedsReconnect);
+    assert_eq!(retry, RefreshOutcome::NeedsReconnect);
+    assert!(world.flagged().await);
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM trakt_rotations WHERE connection_id=$1 AND pair IS NULL)",
+    )
+    .bind(&world.connection_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, after_spend.is_some());
+    if reserved {
+        // Even clearing the flag by reimporting the same token cannot replay it.
+        world.reconnect(&b, &original).await;
+        assert_eq!(
+            refresh_oauth_token(&b, refresh()).await,
+            RefreshOutcome::NeedsReconnect
+        );
+        assert!(world.flagged().await);
+        assert_eq!(provider.calls(), 1);
+    }
+}
+
+#[tokio::test]
+async fn trakt_exchange_502_after_consumption() {
+    check_trakt_exchange_failure(Some(axum::http::StatusCode::BAD_GATEWAY)).await;
+}
+
+#[tokio::test]
+async fn trakt_exchange_504_after_consumption() {
+    check_trakt_exchange_failure(Some(axum::http::StatusCode::GATEWAY_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn trakt_exchange_invalid_grant_releases_reservation() {
+    check_trakt_exchange_failure(None).await;
+}
+
+#[tokio::test]
+async fn trakt_releases_a_rotated_bearer_only_after_persistence() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+
+    for failure in [
+        None,
+        Some("journal"),
+        Some("verify"),
+        Some("encrypt"),
+        Some("update"),
+        Some("commit"),
+    ] {
+        let working = instance(Duration::from_secs(20)).await;
+        let mut gateway = instance(Duration::from_secs(20)).await;
+        let world = World::seed(pool.clone(), &working).await;
+        let original = trakt_credentials();
+        world.reconnect(&working, &original).await;
+        if failure == Some("encrypt") {
+            sqlx::query(
+                "UPDATE app_connections SET credentials = 'mock:kms:test:value' WHERE id = $1",
+            )
+            .bind(&world.connection_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            gateway.crypto = Arc::new(crypto::CryptoService::from_envelope_backend(Box::new(
+                EncryptFailure(original.clone()),
+            )));
+        }
+
+        let trigger = format!("rfx_{}", uuid::Uuid::new_v4().simple());
+        if matches!(failure, Some("update" | "commit")) {
+            sqlx::query(&format!(
+                "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'injected persistence failure'; END; $$"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (kind, timing) = if failure == Some("commit") {
+                ("CONSTRAINT ", "AFTER UPDATE")
+            } else {
+                ("", "BEFORE UPDATE")
+            };
+            let defer = if failure == Some("commit") {
+                " DEFERRABLE INITIALLY DEFERRED"
+            } else {
+                ""
+            };
+            sqlx::query(&format!(
+                "CREATE {kind}TRIGGER {trigger} {timing} ON app_connections{defer}
+                 FOR EACH ROW WHEN (NEW.id = '{}') EXECUTE FUNCTION {trigger}()",
+                world.connection_id
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        if failure == Some("journal") {
+            // Sequence increments survive rollback. Reject only the first
+            // journal commit, after Trakt has issued the pair.
+            sqlx::raw_sql(&format!(
+                "CREATE SEQUENCE {trigger};
+                 CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN IF nextval('{trigger}') = 1 THEN RAISE EXCEPTION 'retry'; END IF; RETURN NEW; END; $$;
+                 CREATE CONSTRAINT TRIGGER {trigger} AFTER UPDATE ON trakt_rotations
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.connection_id = '{}')
+                 EXECUTE FUNCTION {trigger}()", world.connection_id
+            )).execute(&pool).await.unwrap();
+        }
+        let before = stored_ciphertext(&world).await;
+        let provider = Provider::with_live("rt-0");
+        *provider.bad_profile.lock().unwrap() = failure == Some("verify");
+        let config = trakt_config(Arc::clone(&provider)).await;
+        let outcome = refresh_oauth_token(
+            &gateway,
+            OAuthRefresh {
+                provider: "trakt",
+                ..world.refresh(config)
+            },
+        )
+        .await;
+
+        if matches!(failure, Some("update" | "commit")) {
+            sqlx::query(&format!("DROP FUNCTION {trigger}() CASCADE"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        if failure == Some("encrypt") {
+            assert_eq!(outcome, RefreshOutcome::PersistenceFailed);
+            assert_eq!(provider.calls(), 0, "no key, no spend");
+            continue;
+        }
+        assert_eq!(provider.live.lock().unwrap().as_deref(), Some("rt-1"));
+        if failure == Some("journal") {
+            sqlx::raw_sql(&format!(
+                "DROP FUNCTION {trigger}() CASCADE; DROP SEQUENCE {trigger}"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        if matches!(failure, Some("verify" | "update" | "commit")) {
+            assert_eq!(
+                outcome,
+                if failure == Some("verify") {
+                    RefreshOutcome::Unavailable
+                } else {
+                    RefreshOutcome::PersistenceFailed
+                }
+            );
+            assert_eq!(stored_ciphertext(&world).await, before);
+            *provider.bad_profile.lock().unwrap() = false;
+            // A different gateway must recover without another exchange.
+            let retry = refresh_oauth_token(
+                &working,
+                OAuthRefresh {
+                    provider: "trakt",
+                    ..world.refresh(config)
+                },
+            )
+            .await;
+            assert_eq!(token(&retry), Some("at-1"), "{failure:?}");
+        } else {
+            assert_eq!(token(&outcome), Some("at-1"));
+        }
+        assert_eq!(provider.calls(), 1, "{failure:?}");
+        let stored = world.stored(&working).await.unwrap();
+        assert_eq!(stored["access_token"], "at-1");
+        assert_eq!(stored["refresh_token"], "rt-1");
+    }
+}
 
 /// The bug itself: concurrent refreshes from two instances must reach the
 /// provider exactly once, every caller must get the one fresh token, and the

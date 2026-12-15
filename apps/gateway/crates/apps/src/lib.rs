@@ -100,6 +100,8 @@ pub enum TokenBodyFormat {
     Form,
     /// `application/json` (required by Atlassian).
     Json,
+    /// Trakt JSON requires the registered redirect URI and a rotating response.
+    TraktJson,
 }
 
 /// How client credentials are sent during token refresh.
@@ -815,7 +817,53 @@ pub const POSTGRES_PROVIDER: &str = "postgres";
 /// RFC 2606 and can never resolve, so no HTTP request can ever reach it.
 pub const POSTGRES_POLICY_ZONE: &str = ".postgres.onecli.invalid";
 
+// Trakt's edge rejects bare HTTP clients on OAuth endpoints. Renewal owner:
+// OneCLI Trakt maintainer; check Chromium Stable monthly and verify refresh.
+// Keep aligned with packages/api/src/apps/trakt.ts.
+const TRAKT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+
+static TRAKT_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Fixed {
+        url: "https://api.trakt.tv/oauth/token",
+        alternates: &[],
+    },
+    requested_lifetimes: None,
+    client_id_env: "TRAKT_CLIENT_ID",
+    client_secret_env: "TRAKT_CLIENT_SECRET",
+    body_format: TokenBodyFormat::TraktJson,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
+
 static APP_PROVIDERS: &[AppProvider] = &[
+    AppProvider {
+        provider: "trakt",
+        display_name: "Trakt",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.trakt.tv"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&TRAKT_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[
+            CredentialHeader {
+                credential_field: "client_id",
+                header_name: "trakt-api-key",
+            },
+            CredentialHeader {
+                credential_field: "api_version",
+                header_name: "trakt-api-version",
+            },
+        ],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     AppProvider {
         provider: "salesforce",
         display_name: "Salesforce",
@@ -913,7 +961,14 @@ static APP_PROVIDERS: &[AppProvider] = &[
         host_rules: &[
             HostRule {
                 pattern: HostPattern::Exact("gmail.googleapis.com"),
-                path_prefix: None,
+                path_prefix: Some("/gmail/"),
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("gmail.googleapis.com"),
+                path_prefix: Some("/upload/gmail/v1/"),
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
                 credential_host_field: None,
@@ -922,13 +977,6 @@ static APP_PROVIDERS: &[AppProvider] = &[
             HostRule {
                 pattern: HostPattern::Exact("www.googleapis.com"),
                 path_prefix: Some("/gmail/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/batch/gmail/"),
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
                 credential_host_field: None,
@@ -945,22 +993,13 @@ static APP_PROVIDERS: &[AppProvider] = &[
     AppProvider {
         provider: "google-calendar",
         display_name: "Google Calendar",
-        host_rules: &[
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/calendar/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-            HostRule {
-                pattern: HostPattern::Exact("www.googleapis.com"),
-                path_prefix: Some("/batch/calendar/"),
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
-        ],
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("www.googleapis.com"),
+            path_prefix: Some("/calendar/"),
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
         refresh: Some(&GOOGLE_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
@@ -2966,7 +3005,7 @@ pub fn provider_for_host_and_path(
         return path_match;
     }
 
-    // Fallback: host-only match for dedicated subdomains (e.g., gmail.googleapis.com).
+    // Fallback: host-only match for dedicated subdomains (e.g., api.github.com).
     // Skip when the host has path-scoped providers (shared hosts like
     // www.googleapis.com) — the first match would be arbitrary and misleading.
     if host_has_path_scoped_providers(hostname) {
@@ -3572,10 +3611,53 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
     resp.json().await.unwrap_or(serde_json::Value::Null)
 }
 
+/// Only verify a rotated bearer once it is recoverable. Never release it on
+/// a mismatch, a malformed profile, a redirect, or a transient failure.
+pub async fn verify_trakt_account(
+    config: &RefreshConfig,
+    creds: &serde_json::Value,
+    access: &str,
+) -> anyhow::Result<()> {
+    let token_url = config
+        .endpoint_for_connection(creds)
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt endpoint"))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let expected = creds["trakt_user_uuid"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt identity"))?;
+    let client_id = creds["client_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Trakt client"))?;
+    let settings = reqwest::Url::parse(&token_url)?.join("/users/settings")?;
+    let failed = || anyhow::anyhow!("Trakt account verification failed; reconnect");
+    let profile = client
+        .get(settings)
+        .bearer_auth(access)
+        .header("trakt-api-key", client_id)
+        .header("trakt-api-version", "2")
+        .header("content-type", "application/json")
+        .header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT)
+        .timeout(REFRESH_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| failed())?;
+    if !profile.status().is_success()
+        || token_endpoint_body(profile).await["user"]["ids"]["uuid"].as_str() != Some(expected)
+    {
+        return Err(failed());
+    }
+
+    Ok(())
+}
+
 /// Refresh an expired access token using the provider's token endpoint.
 /// Returns (new_access_token, expires_at, optional_new_refresh_token).
 ///
 /// Client credentials are resolved in order:
+/// Trakt reads its client exclusively from the encrypted connection. Other providers use:
 /// 1. Explicit `client_id`/`client_secret` (from BYOC AppConfig)
 /// 2. Env vars from `RefreshConfig` (platform defaults)
 ///
@@ -3602,27 +3684,48 @@ pub async fn refresh_access_token(
     let token_url = config.endpoint_for_connection(creds).ok_or_else(|| {
         anyhow::anyhow!("connection has no valid account host for its token endpoint")
     })?;
-    let client_id = match byoc_client_id {
-        Some(id) => id.to_string(),
-        None => std::env::var(config.client_id_env)
-            .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_id_env))?,
+    let trakt = matches!(config.body_format, TokenBodyFormat::TraktJson);
+    let connection_client = |field: &str| {
+        creds[field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Trakt connection lacks its OAuth client; migrate or reimport")
+            })
     };
-    let client_secret = match byoc_client_secret {
-        Some(secret) => secret.to_string(),
-        None => std::env::var(config.client_secret_env)
-            .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
+    let (client_id, client_secret) = if trakt {
+        (
+            connection_client("client_id")?,
+            connection_client("client_secret")?,
+        )
+    } else {
+        let resolve = |byoc: Option<&str>, env| {
+            byoc.map(str::to_owned).map_or_else(
+                || std::env::var(env).map_err(|_| anyhow::anyhow!("{env} env var not set")),
+                Ok,
+            )
+        };
+        (
+            resolve(byoc_client_id, config.client_id_env)?,
+            resolve(byoc_client_secret, config.client_secret_env)?,
+        )
     };
 
     let mut client = reqwest::Client::builder();
-    if matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
+    if trakt || matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
+    let client = client.build()?;
     let mut req = client
-        .build()?
-        .post(token_url)
+        .post(&token_url)
         // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
         .header("accept", "application/json")
         .timeout(REFRESH_REQUEST_TIMEOUT);
+
+    if trakt {
+        req = req.header(reqwest::header::USER_AGENT, TRAKT_USER_AGENT);
+    }
 
     if matches!(config.client_auth, ClientCredentialMethod::BasicAuth) {
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -3637,13 +3740,26 @@ pub async fn refresh_access_token(
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ]),
-        (TokenBodyFormat::Json, ClientCredentialMethod::Body) => {
+        (TokenBodyFormat::Json | TokenBodyFormat::TraktJson, ClientCredentialMethod::Body) => {
             let mut body = serde_json::json!({
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "refresh_token": refresh_token,
                 "grant_type": "refresh_token",
             });
+            if trakt {
+                let redirect_uri = creds["redirect_uri"]
+                    .as_str()
+                    .filter(|uri| !uri.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Trakt connection lacks its registered redirect URI")
+                    })?;
+                creds["trakt_user_uuid"]
+                    .as_str()
+                    .filter(|uuid| !uuid.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Trakt account identity missing; reconnect"))?;
+                body["redirect_uri"] = redirect_uri.into();
+            }
             if let Some(lifetimes) = config.requested_lifetimes {
                 body["expires_in"] = lifetimes.access_secs.into();
                 body["refresh_token_expires_in"] = lifetimes.refresh_secs.into();
@@ -3654,6 +3770,9 @@ pub async fn refresh_access_token(
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ]),
+        (TokenBodyFormat::TraktJson, ClientCredentialMethod::BasicAuth) => {
+            anyhow::bail!("Trakt refresh requires body authentication");
+        }
         (TokenBodyFormat::Json, ClientCredentialMethod::BasicAuth) => {
             req.json(&serde_json::json!({
                 "refresh_token": refresh_token,
@@ -3662,7 +3781,8 @@ pub async fn refresh_access_token(
         }
     };
     let resp = req.send().await.map_err(|error| {
-        if matches!(config.endpoint, TokenEndpoint::Tenant(_))
+        if trakt
+            || matches!(config.endpoint, TokenEndpoint::Tenant(_))
             || config.requested_lifetimes.is_some()
         {
             anyhow::anyhow!("refresh request failed")
@@ -3676,7 +3796,10 @@ pub async fn refresh_access_token(
 
     // Expiring, rotating providers must not turn malformed or error replies
     // into a successful credential update. Never echo their response secrets.
-    if let Some(lifetimes) = config.requested_lifetimes {
+    if trakt || config.requested_lifetimes.is_some() {
+        let max_lifetime = config
+            .requested_lifetimes
+            .map(|lifetimes| lifetimes.access_secs);
         let invalid =
             || anyhow::anyhow!("token refresh returned an invalid rotating token response");
         if !status.is_success() {
@@ -3713,7 +3836,7 @@ pub async fn refresh_access_token(
             .filter(|value| !value.is_empty() && value.trim() == *value && *value != refresh_token)
             .ok_or_else(invalid)?;
         let lifetime = match body.get("expires_in") {
-            None => lifetimes.access_secs,
+            None => max_lifetime.ok_or_else(invalid)?,
             Some(value) => value
                 .as_i64()
                 .filter(|seconds| *seconds > 0)
@@ -3726,7 +3849,9 @@ pub async fn refresh_access_token(
         let expiry = i64::try_from(now)
             .ok()
             .and_then(|now| {
-                now.checked_add(config.trusted_lifetime(lifetime.min(lifetimes.access_secs)))
+                now.checked_add(
+                    config.trusted_lifetime(max_lifetime.map_or(lifetime, |cap| lifetime.min(cap))),
+                )
             })
             .ok_or_else(invalid)?;
         return Ok((access.to_string(), expiry, Some(rotated.to_string())));
@@ -4308,7 +4433,10 @@ mod tests {
             "/drive/*"
         );
         // Dedicated subdomains use wildcard
-        assert_eq!(path_pattern_for("gmail", "gmail.googleapis.com"), "*");
+        assert_eq!(
+            path_pattern_for("gmail", "gmail.googleapis.com"),
+            "/gmail/*"
+        );
         assert_eq!(path_pattern_for("github", "api.github.com"), "*");
     }
 
@@ -4475,6 +4603,28 @@ mod tests {
     }
 
     #[test]
+    fn gmail_upload_send_uses_bearer() {
+        let host = "gmail.googleapis.com";
+        let path = "/upload/gmail/v1/users/me/messages/send?uploadType=multipart";
+        let rules = build_app_injection_rules("gmail", host, "fixture");
+        let (_, injections) = rules
+            .iter()
+            .find(|(pattern, _)| inject::path_matches(path, pattern))
+            .expect("Gmail attachment send");
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer fixture".to_string().into(),
+            }
+        );
+        assert_eq!(
+            provider_for_host_and_path(host, path),
+            Some(("gmail", "Gmail"))
+        );
+    }
+
+    #[test]
     fn gmail_matches_www_googleapis() {
         // Gmail claims www.googleapis.com (with /gmail/ path prefix)
         let injections = build_app_injections("gmail", "www.googleapis.com", "ya29.test");
@@ -4498,18 +4648,24 @@ mod tests {
     }
 
     #[test]
-    fn google_calendar_produces_two_injection_rules() {
-        let rules =
-            build_app_injection_rules("google-calendar", "www.googleapis.com", "ya29.cal_test");
-        assert_eq!(
-            rules.len(),
-            2,
-            "expected two rules for Calendar on www.googleapis.com"
-        );
-
-        let patterns: Vec<&str> = rules.iter().map(|(p, _)| p.as_str()).collect();
-        assert!(patterns.contains(&"/calendar/*"));
-        assert!(patterns.contains(&"/batch/calendar/*"));
+    fn unclassified_google_batches_never_receive_mail_or_calendar_credentials() {
+        for (provider, host, service) in [
+            ("gmail", "gmail.googleapis.com", "gmail"),
+            ("gmail", "www.googleapis.com", "gmail"),
+            ("google-calendar", "www.googleapis.com", "calendar"),
+        ] {
+            let rules = build_app_injection_rules(provider, host, "fixture");
+            assert!(rules
+                .iter()
+                .any(|(pattern, _)| pattern == &format!("/{service}/*")));
+            for suffix in ["", "/", "/v1", "/v3?alt=json"] {
+                let path = format!("/batch/{service}{suffix}");
+                assert!(!rules
+                    .iter()
+                    .any(|(pattern, _)| inject::path_matches(&path, pattern)));
+                assert_eq!(provider_for_host_and_path(host, &path), None);
+            }
+        }
     }
 
     // ── Google Drive ──────────────────────────────────────────────────
@@ -5343,12 +5499,6 @@ mod tests {
 
     #[test]
     fn provider_for_host_and_path_matches_batch_endpoints() {
-        let result = provider_for_host_and_path("www.googleapis.com", "/batch/calendar/v3");
-        assert_eq!(result, Some(("google-calendar", "Google Calendar")));
-
-        let result = provider_for_host_and_path("www.googleapis.com", "/batch/gmail/v1");
-        assert_eq!(result, Some(("gmail", "Gmail")));
-
         let result = provider_for_host_and_path("www.googleapis.com", "/batch/drive/v3");
         assert_eq!(result, Some(("google-drive", "Google Drive")));
 
@@ -5429,7 +5579,7 @@ mod tests {
 
     #[test]
     fn dedicated_subdomain_is_not_path_scoped() {
-        assert!(!host_has_path_scoped_providers("gmail.googleapis.com"));
+        assert!(host_has_path_scoped_providers("gmail.googleapis.com"));
         assert!(!host_has_path_scoped_providers("api.github.com"));
     }
 
@@ -8403,6 +8553,97 @@ Some("https://test.salesforce.com/services/oauth2/token")
             let error = local_zendesk_refresh(status, body).await.0.expect_err(body);
             assert_eq!(error.is::<CredentialRevoked>(), revoked, "{status}: {body}");
             assert!(!format!("{error:#}").contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn trakt_refresh_preserves_redirect_uri_and_requires_a_rotated_pair() {
+        let credentials = serde_json::json!({
+            "redirect_uri": "https://fixture.test/Exact/Callback",
+            "trakt_user_uuid": "account-a",
+            "client_id": "client",
+            "client_secret": "secret",
+        });
+        let pair = r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#;
+        let matching = r#"{"user":{"ids":{"uuid":"account-a"}}}"#;
+        for (body, status, profile, succeeds) in [
+            (pair, 200, matching, true),
+            (pair, 200, r#"{"user":{"ids":{"uuid":"account-b"}}}"#, false),
+            (pair, 200, "{}", false),
+            (pair, 401, matching, false),
+            (
+                r#"{"access_token":"fresh","expires_in":3600}"#,
+                200,
+                matching,
+                false,
+            ),
+        ] {
+            let (url, seen) = stub_endpoint_answering(move |head| {
+                if head.starts_with("GET /users/settings ") {
+                    assert!(head.contains("authorization: Bearer fresh"));
+                    assert!(head.contains("trakt-api-key: client"));
+                    (status, "application/json", profile)
+                } else {
+                    (200, "application/json", body)
+                }
+            })
+            .await;
+            let config = RefreshConfig {
+                endpoint: TokenEndpoint::Fixed {
+                    url: Box::leak(url.into_boxed_str()),
+                    alternates: &[],
+                },
+                ..TRAKT_REFRESH
+            };
+            assert!(refresh_access_token(
+                &config,
+                "old",
+                Some("client"),
+                Some("secret"),
+                &serde_json::json!({})
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("lacks its OAuth client"));
+            let mut incomplete = credentials.clone();
+            incomplete.as_object_mut().unwrap().remove("redirect_uri");
+            let missing =
+                refresh_access_token(&config, "old", Some("client"), Some("secret"), &incomplete)
+                    .await
+                    .expect_err("missing redirect URI");
+            assert!(missing.to_string().contains("registered redirect URI"));
+            let mut unbound = credentials.clone();
+            unbound.as_object_mut().unwrap().remove("trakt_user_uuid");
+            assert!(
+                refresh_access_token(&config, "old", Some("client"), Some("secret"), &unbound)
+                    .await
+                    .is_err()
+            );
+            let result = refresh_access_token(
+                &config,
+                "old",
+                Some("wrong-client"),
+                Some("wrong-secret"),
+                &credentials,
+            )
+            .await;
+            let verified = match result {
+                Ok((access, _, _)) => verify_trakt_account(&config, &credentials, &access)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(verified, succeeds);
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), if body == pair { 2 } else { 1 });
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap(),
+                serde_json::json!({
+                    "client_id":"client", "client_secret":"secret", "grant_type":"refresh_token",
+                    "refresh_token":"old", "redirect_uri":"https://fixture.test/Exact/Callback",
+                }),
+            );
         }
     }
 

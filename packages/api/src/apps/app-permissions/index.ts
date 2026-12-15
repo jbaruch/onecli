@@ -90,6 +90,7 @@ import { twilioPermissions } from "./twilio";
 import { dripifyPermissions } from "./dripify";
 import { webflowPermissions } from "./webflow";
 import { tavilyPermissions } from "./tavily";
+import { traktPermissions } from "./trakt";
 import { zendeskPermissions } from "./zendesk";
 
 const permissionRegistry = new Map<string, AppPermissionDefinition>();
@@ -183,4 +184,5 @@ register(twilioPermissions);
 register(dripifyPermissions);
 register(webflowPermissions);
 register(tavilyPermissions);
+register(traktPermissions);
 register(zendeskPermissions);

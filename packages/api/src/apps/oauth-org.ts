@@ -17,6 +17,7 @@ import {
 import { setPartialGrantParams } from "./missing-permissions";
 import {
   createConnection,
+  importTraktConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
@@ -440,7 +441,13 @@ export const orgConnect = async (
   // new shared service on to its vaults.
   let created: { id: string; label: string | null } | null = null;
 
-  if (connectionId) {
+  if (provider === "trakt") {
+    ({ connection, created } = await importTraktConnection(
+      { organizationId },
+      credentials,
+      connectOpts,
+    ));
+  } else if (connectionId) {
     connection = await reconnectConnection(
       { organizationId },
       connectionId,
@@ -483,7 +490,13 @@ export const orgConnect = async (
     await initBlocklistDefaults({ organizationId }, provider, appDef.blocklist);
   }
 
-  if (fields && !fields.privateKey && fields.clientId && fields.clientSecret) {
+  if (
+    provider !== "trakt" &&
+    fields &&
+    !fields.privateKey &&
+    fields.clientId &&
+    fields.clientSecret
+  ) {
     const savedConfig = await saveAppConfigWithoutDisconnect(
       { organizationId },
       provider,

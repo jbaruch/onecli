@@ -1,0 +1,113 @@
+// Copy beside the unmodified v3.1.0 plan.ts. Default OSS move, no item flags.
+import { comparePolicyRules } from "../../lib/policy-rule-order";
+import { createHash } from "node:crypto";
+import {
+  mergePermissions,
+  planOrganization,
+  type OrganizationInput,
+  type MoveRule,
+  type PermissionCopy,
+} from "./plan";
+
+function decisionKey(r: MoveRule | PermissionCopy) {
+  const targets = r.targets
+    .map((t) => JSON.stringify({ ...t, appTools: [...t.appTools].sort() }))
+    .sort();
+  return JSON.stringify([
+    r.action,
+    r.requireApproval,
+    r.rateLimit,
+    r.rateLimitWindow,
+    r.conditions,
+    targets,
+  ]);
+}
+
+export function audit(input: OrganizationInput) {
+  const plan = planOrganization(input, {
+    linksOrganizationItems: false,
+    leavesOrganizationItems: true,
+  });
+  const changes = [];
+  for (const move of [...plan.moves, ...plan.attaches]) {
+    if ("merged" in move && !move.merged) continue;
+    const vault = "workspaceId" in move ? move.workspaceId : move.vaultId;
+    const scope =
+      "workspaceId" in move
+        ? input.workspaces.find((w) => w.id === vault)!
+        : input.vaultsWithRowless.find((v) => v.vaultId === vault)!;
+    const grants = scope.draft.filter((r) => move.grantRuleIds.includes(r.id));
+    if (!move.permissions.length && grants.length) {
+      // An attachment to an existing profile may discard grants instead
+      // of merging them. Never certify it from a hypothetical merge.
+      throw new Error("Review existing profile permissions in " + vault);
+    }
+    // First match wins. Compare published grants in gateway order with the
+    // actual permission sequence, including changes hidden by deduplication.
+    const ids = new Set(grants.map((r) => r.logicalId));
+    const published = scope.published
+      .filter((r) => r.enabled && ids.has(r.logicalId))
+      .sort(comparePolicyRules);
+    const after = move.permissions.map(decisionKey);
+    for (const agent of move.agentIds) {
+      const before = published.filter((r) =>
+        r.identities.some((i) => i.agentId === agent),
+      );
+      if (
+        before.length !== after.length ||
+        before.some((r, i) => decisionKey(r) !== after[i])
+      ) {
+        changes.push({ vault, agent, before, after: move.permissions });
+      }
+    }
+    // Group by the planner's decision, before it coalesces equal asks.
+    // A surviving fromRuleId alone can hide a second source that blocked.
+    const groups = new Map<string, MoveRule[]>();
+    for (const r of grants) {
+      const key = decisionKey(r);
+      groups.set(key, [...(groups.get(key) ?? []), r]);
+    }
+    const start = changes.length;
+    for (const rules of groups.values()) {
+      const { permissions, madeAsk } = mergePermissions(rules, move.agentIds);
+      if (!permissions.length) continue;
+      const missing = move.agentIds.filter(
+        (id) => !rules.some((r) => r.identities.some((i) => i.agentId === id)),
+      );
+      if (!missing.length) continue;
+      changes.push({
+        vault,
+        missing,
+        madeAsk,
+        sources: rules.map((r) => ({
+          id: r.id,
+          agents: r.identities.map((i) => i.agentId),
+          action: r.action,
+          requireApproval: r.requireApproval,
+        })),
+        after: permissions,
+      });
+    }
+    if (
+      move.permissionsMadeAsk &&
+      !changes.slice(start).some((c) => "madeAsk" in c && c.madeAsk)
+    )
+      throw new Error("Unreconciled permissionsMadeAsk in " + vault);
+  }
+  return {
+    organization: input.organizationId,
+    refusals: plan.refusals,
+    changes,
+  };
+}
+
+export function gate(reports: ReturnType<typeof audit>[], accepted?: string) {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(reports))
+    .digest("hex");
+  const pass =
+    reports.length > 0 &&
+    reports.every((r) => !r.refusals.length) &&
+    (reports.every((r) => !r.changes.length) || accepted === digest);
+  return { digest, pass };
+}

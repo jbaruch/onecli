@@ -1027,6 +1027,62 @@ mod service_permission_tests {
         assert_eq!(decide(&rules, &req), Decision::allow_approval());
     }
 
+    #[test]
+    fn gmail_uploads_require_the_same_tool_permission_as_metadata_requests() {
+        let gmail_rule = |tool: &str, priority, level| {
+            levelled(
+                base(
+                    tool,
+                    priority,
+                    "permission",
+                    vec![Target::Connection {
+                        id: "gmail-connection".to_string(),
+                        provider: "gmail".to_string(),
+                        tools: vec![tool.to_string()],
+                        methods: MethodFilter::Any,
+                    }],
+                ),
+                level,
+            )
+        };
+        let allow_writes = gmail_rule("write_all", 11, Level::Allow);
+        let mut req = carrying(&[]);
+        req.host = "gmail.googleapis.com".to_string();
+        req.winning_connection_id = Some("gmail-connection".to_string());
+        req.has_injections = true;
+
+        for (tool, method, suffix) in [
+            ("send_email", "POST", "messages/send"),
+            ("create_draft", "POST", "drafts"),
+            ("update_draft", "PUT", "drafts/draft-id"),
+            ("send_draft", "POST", "drafts/send"),
+            ("import_message", "POST", "messages/import"),
+            ("insert_message", "POST", "messages"),
+        ] {
+            req.method = method.to_string();
+            let path = format!("/gmail/v1/users/me/{suffix}");
+            let ask = [gmail_rule(tool, 10, Level::Ask), allow_writes.clone()];
+            let block = [gmail_rule(tool, 10, Level::Never), allow_writes.clone()];
+            for form in [format!("/upload{path}?uploadType=multipart"), path] {
+                req.path = form;
+                assert_eq!(
+                    decide(&ask, &req),
+                    Decision::allow_approval(),
+                    "{}",
+                    req.path
+                );
+                assert_eq!(winner(&ask, &req), Some(tool), "{}", req.path);
+                assert_eq!(decide(&block, &req), Decision::block(), "{}", req.path);
+                assert_eq!(
+                    winner(std::slice::from_ref(&allow_writes), &req),
+                    Some("write_all"),
+                    "{}",
+                    req.path
+                );
+            }
+        }
+    }
+
     /// A never switch does not take a tool's own row away: the tool
     /// at allow goes through, the tool at ask is held for approval, and
     /// every other call of the service is blocked.

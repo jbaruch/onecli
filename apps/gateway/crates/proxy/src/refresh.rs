@@ -46,6 +46,8 @@ use tracing::{debug, warn};
 use crate::connect::{PolicyEngine, PolicyEngineExt as _};
 use crypto::owners;
 
+mod trakt;
+
 /// The pieces of an OAuth refresh the caller has already resolved.
 pub(crate) struct OAuthRefresh<'a> {
     pub connection_id: &'a str,
@@ -71,13 +73,15 @@ pub(crate) enum RefreshOutcome {
     /// The connection is gone or disconnected, so nothing from the caller's
     /// stale copy may be injected.
     Revoked,
-    /// The provider refused this credential's refresh token (now, or on an
-    /// earlier attempt that flagged the row). Only the user reconnecting can
+    /// The provider refused the token or a single-use exchange has an
+    /// unknown outcome. Only the user reconnecting can
     /// fix it, so the request is answered with `service_needs_reconnect`.
     NeedsReconnect,
-    /// The refresh could not run or did not succeed. The caller keeps the
-    /// token it came in with, exactly as before serialization existed.
+    /// The refresh could not run or did not succeed. Trakt fails the request;
+    /// other providers may fall back to the token the caller came in with.
     Unavailable,
+    /// Trakt issued a token pair, but the gateway could not make it durable.
+    PersistenceFailed,
 }
 
 impl std::fmt::Debug for RefreshOutcome {
@@ -91,6 +95,7 @@ impl std::fmt::Debug for RefreshOutcome {
             Self::Revoked => f.write_str("Revoked"),
             Self::NeedsReconnect => f.write_str("NeedsReconnect"),
             Self::Unavailable => f.write_str("Unavailable"),
+            Self::PersistenceFailed => f.write_str("PersistenceFailed"),
         }
     }
 }
@@ -192,8 +197,8 @@ pub(crate) async fn refresh_oauth_token(
         };
     }
 
-    // The provider already refused exactly this credential: asking again
-    // cannot succeed. A reconnect stores a new credential and clears the flag.
+    // A refused or potentially spent credential must not be retried.
+    // Reconnecting stores a new credential and clears the flag.
     if stored.reauth_required {
         return RefreshOutcome::NeedsReconnect;
     }
@@ -210,19 +215,35 @@ pub(crate) async fn refresh_oauth_token(
 
     // Only the request that actually spends looks up the OAuth client; the
     // ones that found a fresh token above never needed it.
-    let byoc = engine
-        .resolve_byoc_credentials(
-            refresh.workspace_id,
-            refresh.provider,
-            refresh.connection_id,
-        )
-        .await;
+    let requires_persistence =
+        matches!(refresh.config.body_format, apps::TokenBodyFormat::TraktJson);
+    let byoc = if requires_persistence {
+        // Trakt spends the old refresh token. Require WAL flush even when
+        // the database defaults to asynchronous commit.
+        if let Err(e) = sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await
+        {
+            warn!(provider = %refresh.provider, error = %e, "token refresh: could not require durable commit");
+            return RefreshOutcome::Unavailable;
+        }
+        None
+    } else {
+        engine
+            .resolve_byoc_credentials(
+                refresh.workspace_id,
+                refresh.provider,
+                refresh.connection_id,
+            )
+            .await
+    };
 
     // Detached from the request: once the provider is asked, the answer must
     // reach the database even if the request that asked is gone. The task owns
     // the transaction, so the lock is held until the result is stored, and a
     // shutdown guard, so the drain waits for it rather than exiting between
     // the provider minting a pair and the database storing it.
+    let pool = engine.pool.clone();
     let crypto = Arc::clone(&engine.crypto);
     let connection_id = refresh.connection_id.to_string();
     let provider = refresh.provider.to_string();
@@ -236,18 +257,31 @@ pub(crate) async fn refresh_oauth_token(
             Some((id, secret)) => (Some(id.as_str()), Some(secret.as_str())),
             None => (None, None),
         };
-        let (access_token, expires_at, rotated) = match apps::refresh_access_token(
-            config,
-            &refresh_token,
-            byoc_id,
-            byoc_secret,
-            &current,
-        )
-        .await
-        {
+        let result = if requires_persistence {
+            trakt::rotate(
+                &pool,
+                &crypto,
+                &owner_org_id,
+                &connection_id,
+                config,
+                &current,
+                &refresh_token,
+            )
+            .await
+        } else {
+            apps::refresh_access_token(config, &refresh_token, byoc_id, byoc_secret, &current).await
+        };
+        let (access_token, expires_at, rotated) = match result {
             Ok(minted) => minted,
-            Err(e) if e.is::<apps::CredentialRevoked>() => {
-                return flag_refused(tx, &connection_id, &provider, &stored).await;
+            Err(e) if e.is::<apps::CredentialRevoked>() || e.is::<trakt::UnresolvedSpend>() => {
+                return flag_needs_reconnect(tx, &connection_id, &provider, &stored).await;
+            }
+            Err(_) if requires_persistence => {
+                warn!(
+                    connection_id,
+                    "Trakt rotation unavailable; check recovery state"
+                );
+                return RefreshOutcome::PersistenceFailed;
             }
             Err(e) => {
                 debug!(provider = %provider, error = ?e, "token refresh failed");
@@ -255,13 +289,21 @@ pub(crate) async fn refresh_oauth_token(
             }
         };
 
+        if requires_persistence
+            && (expires_at < now_secs()
+                || apps::verify_trakt_account(config, &current, &access_token)
+                    .await
+                    .is_err())
+        {
+            return RefreshOutcome::Unavailable;
+        }
         let mut next = current;
         next["access_token"] = Value::String(access_token.clone());
         next["expires_at"] = serde_json::json!(expires_at);
         if let Some(rotated) = rotated {
             next["refresh_token"] = Value::String(rotated);
         }
-        persist(
+        let persisted = persist(
             &crypto,
             &mut *tx,
             &owner_org_id,
@@ -271,29 +313,51 @@ pub(crate) async fn refresh_oauth_token(
             &next,
         )
         .await;
-        if let Err(e) = tx.commit().await {
-            warn!(provider = %provider, error = %e, "token refresh: commit failed; the new token is not stored");
+        if requires_persistence {
+            // Promotion and removal of the recovery copy must commit together.
+            if !persisted
+                || !matches!(
+                    sqlx::query("DELETE FROM trakt_rotations WHERE connection_id=$1")
+                        .bind(&connection_id).execute(&mut *tx).await,
+                    Ok(result) if result.rows_affected() == 1
+                )
+            {
+                return RefreshOutcome::PersistenceFailed;
+            }
         }
-        // The token is valid whether or not it was stored: the provider minted
-        // it. Serving it costs nothing even when the row moved on.
+        if let Err(e) = tx.commit().await {
+            warn!(provider = %provider, error = %e, "token refresh: credential commit failed; withholding Trakt bearer");
+            if requires_persistence {
+                return RefreshOutcome::PersistenceFailed;
+            }
+        }
         RefreshOutcome::Token {
             access_token,
             expires_at: Some(expires_at),
         }
     });
 
-    spend.await.unwrap_or_else(|e| {
+    // Bound the request even if a journal retry has to outlive it.
+    let result = if requires_persistence {
+        match tokio::time::timeout(std::time::Duration::from_secs(40), spend).await {
+            Ok(outcome) => outcome,
+            Err(_) => return RefreshOutcome::PersistenceFailed,
+        }
+    } else {
+        spend.await
+    };
+    result.unwrap_or_else(|e| {
         warn!(error = %e, "token refresh task failed");
         RefreshOutcome::Unavailable
     })
 }
 
-/// Record, inside the refresh's own transaction, that the provider refused
-/// the refresh token of `expected`. Conditional on that credential still being
+/// Record that the refresh token of `expected` cannot safely be used again.
+/// Conditional on that credential still being
 /// stored: a reconnect that landed while the provider answered is never
 /// flagged, and this request then simply falls back like any failed refresh.
-/// If the flag cannot be written the refusal is still true for this request.
-async fn flag_refused(
+/// If the flag cannot be written reconnect is still needed for this request.
+async fn flag_needs_reconnect(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     connection_id: &str,
     provider: &str,
@@ -306,15 +370,14 @@ async fn flag_refused(
             }
             warn!(
                 connection_id,
-                provider, "refresh token refused for good; connection needs reconnect"
+                provider, "refresh token unusable; connection needs reconnect"
             );
             RefreshOutcome::NeedsReconnect
         }
         Ok(false) => {
             debug!(
                 connection_id,
-                provider,
-                "refresh token refused, but the credential changed meanwhile; not flagging"
+                provider, "credential changed during refresh; not flagging"
             );
             RefreshOutcome::Unavailable
         }
@@ -327,7 +390,7 @@ async fn flag_refused(
 
 /// Record that the provider refused a key-minted credential for good (a
 /// GitHub App installation that is gone, a deleted service-account key, a
-/// rotated client secret), the counterpart of [`flag_refused`] for credentials
+/// rotated client secret), the counterpart of [`flag_needs_reconnect`] for credentials
 /// that re-mint from a long-lived key and so spend nothing under a lock.
 /// Conditional on `expected` (the ciphertext the mint read) still being
 /// stored, so a reconnect that landed meanwhile is never flagged.
@@ -362,8 +425,8 @@ pub(crate) async fn flag_revoked_key(
 }
 
 /// Encrypt and store refreshed credentials, only over the ciphertext they were
-/// computed from. Failures are logged and never fail the request: the token is
-/// already in hand.
+/// computed from. Returns whether the write succeeded. If the executor is in
+/// a transaction, the caller must still commit.
 pub(crate) async fn persist<'c, E>(
     crypto: &crypto::CryptoService,
     executor: E,
@@ -372,32 +435,37 @@ pub(crate) async fn persist<'c, E>(
     provider: &str,
     expected: &str,
     creds: &Value,
-) where
+) -> bool
+where
     E: sqlx::PgExecutor<'c>,
 {
     let Ok(json) = serde_json::to_string(creds) else {
         debug!(provider = %provider, "failed to serialize refreshed credentials");
-        return;
+        return false;
     };
     let owner = owners::APP_CONNECTION_CREDENTIALS.owner(owner_org_id, connection_id);
     let encrypted = match crypto.encrypt(&json, &owner).await {
         Ok(encrypted) => encrypted,
         Err(e) => {
             debug!(provider = %provider, error = ?e, "failed to encrypt refreshed credentials");
-            return;
+            return false;
         }
     };
     match db::replace_app_connection_credentials(executor, connection_id, expected, &encrypted)
         .await
     {
-        Ok(true) => debug!(provider = %provider, "persisted refreshed credentials"),
-        Ok(false) => debug!(
-            provider = %provider,
-            connection_id = %connection_id,
-            "connection changed during refresh; keeping the newer stored credentials"
-        ),
+        Ok(true) => true,
+        Ok(false) => {
+            debug!(
+                provider = %provider,
+                connection_id = %connection_id,
+                "connection changed during refresh; keeping the newer stored credentials"
+            );
+            false
+        }
         Err(e) => {
-            warn!(provider = %provider, error = ?e, "failed to persist refreshed credentials")
+            warn!(provider = %provider, error = ?e, "failed to persist refreshed credentials");
+            false
         }
     }
 }

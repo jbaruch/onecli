@@ -354,6 +354,17 @@ fn upstream_header_timeout() -> Duration {
     })
 }
 
+/// Records when a pending Gmail History send is dropped before its deadline or response.
+struct GmailHistoryCancellation(Option<uuid::Uuid>);
+
+impl Drop for GmailHistoryCancellation {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            info!(history_attempt_id = %id, outcome = "cancelled", "Gmail history upstream send cancelled");
+        }
+    }
+}
+
 /// Mint any deferred credentials and fold their rules into the request's
 /// injection set. Called once the request is allowed — see
 /// [`crate::connect::PendingInjection`] (this crate's `connect`).
@@ -407,7 +418,10 @@ pub async fn materialize_injections<'a>(
                     Some(pending.workspace_id.as_str()),
                 )));
             }
-            Err(crate::connect::TokenFailure::Unavailable) => {
+            Err(
+                crate::connect::TokenFailure::Unavailable
+                | crate::connect::TokenFailure::PersistenceFailed,
+            ) => {
                 warn!(
                     connection_id = %pending.conn.id,
                     provider = %pending.conn.provider,
@@ -415,16 +429,8 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "could not resolve the connection's credential after the request was allowed"
                 );
-                return Err(Box::new(response::json(
-                    StatusCode::BAD_GATEWAY,
-                    serde_json::json!({
-                        "error": response::ERROR_CREDENTIAL_UNAVAILABLE,
-                        "message": format!(
-                            "OneCLI could not obtain a credential for the {} service, \
-                             so the request was not forwarded.",
-                            pending.conn.provider
-                        ),
-                    }),
+                return Err(Box::new(response::credential_resolution_failed(
+                    &pending.conn.provider,
                 )));
             }
         }
@@ -505,6 +511,22 @@ async fn forward_request_metered(
     release: &dyn crate::connect::ReleaseCheck,
 ) -> Result<Response<hooks::ForwardResponseBody>> {
     let start = std::time::Instant::now();
+    // reqwest resolves dot segments and treats backslashes as separators.
+    // Reject before policy so the authorized resource cannot change on send.
+    let raw = req.uri().path();
+    if raw.contains('\\')
+        || raw.split('/').any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().replace("%25", "%").as_str(),
+                "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+            )
+        })
+    {
+        return Ok(response::json_error(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "Ambiguous request path"}),
+        ));
+    }
     let method = req.method().clone();
     let path = req
         .uri()
@@ -1406,8 +1428,19 @@ async fn forward_request_metered(
     // Without this bound, an upstream that accepts the request and then never
     // answers leaves the forwarding future pending forever while the client
     // sees only its own eventual timeout.
-    let upstream_resp = match tokio::time::timeout(upstream_header_timeout(), upstream.send()).await
-    {
+    let mut gmail_history = GmailHistoryCancellation(
+        (method == hyper::Method::GET
+            && scheme == "https"
+            && host
+                .strip_suffix(":443")
+                .unwrap_or(host)
+                .eq_ignore_ascii_case("gmail.googleapis.com")
+            && parts.uri.path() == "/gmail/v1/users/me/history")
+            .then(uuid::Uuid::new_v4),
+    );
+    let send_result = tokio::time::timeout(upstream_header_timeout(), upstream.send()).await;
+    gmail_history.0 = None;
+    let upstream_resp = match send_result {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             // The resolver refused every address this name resolved to, or
@@ -2255,6 +2288,34 @@ pub(crate) fn undelivered_response<S>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refuse_dot_segments_before_forwarding_on_any_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for segment in [
+            ".",
+            "..",
+            "%2e",
+            "%2E.",
+            ".%2e",
+            "%2e%2E",
+            "%252e%252e",
+            "%252E",
+            "%2E%252e",
+            ".%252E",
+        ] {
+            // A URL client would resolve the traversal before it hit the gateway.
+            let gateway = gateway_serving_one_request("127.0.0.1:1".parse().unwrap()).await;
+            let mut stream = tokio::net::TcpStream::connect(gateway).await.unwrap();
+            let request = format!(
+                "GET /2/dm_conversations/{segment}/dm_events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{segment}: {answer}");
+        }
+    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 
