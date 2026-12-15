@@ -511,6 +511,22 @@ async fn forward_request_metered(
     release: &dyn crate::connect::ReleaseCheck,
 ) -> Result<Response<hooks::ForwardResponseBody>> {
     let start = std::time::Instant::now();
+    // reqwest resolves dot segments and treats backslashes as separators.
+    // Reject before policy so the authorized resource cannot change on send.
+    let raw = req.uri().path();
+    if raw.contains('\\')
+        || raw.split('/').any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+            )
+        })
+    {
+        return Ok(response::json_error(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "Ambiguous request path"}),
+        ));
+    }
     let method = req.method().clone();
     let path = req
         .uri()
@@ -2272,6 +2288,23 @@ pub(crate) fn undelivered_response<S>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refuse_dot_segments_before_forwarding_on_any_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for segment in [".", "..", "%2e", "%2E.", ".%2e", "%2e%2E"] {
+            // A URL client would resolve the traversal before it hit the gateway.
+            let gateway = gateway_serving_one_request("127.0.0.1:1".parse().unwrap()).await;
+            let mut stream = tokio::net::TcpStream::connect(gateway).await.unwrap();
+            let request = format!(
+                "GET /2/dm_conversations/{segment}/dm_events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{segment}: {answer}");
+        }
+    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 
