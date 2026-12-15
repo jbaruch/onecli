@@ -1,3 +1,4 @@
+import { asciiLower } from "../../lib/path-match";
 import { countTopLevelLiteralKeys } from "./graphql";
 
 export type GoogleWriteKind = "ordinary" | "destructive";
@@ -49,7 +50,7 @@ export function classifyGoogleWrite(
   const queryStart = path.indexOf("?");
   const pathname = queryStart < 0 ? path : path.slice(0, queryStart);
   if (
-    method === "DELETE" ||
+    asciiLower(method) === "delete" ||
     (provider === "gmail" && pathname.endsWith("/trash"))
   )
     return "destructive";

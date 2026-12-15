@@ -18,7 +18,7 @@ pub(super) fn classify_google_write(
     path: &str,
     body: Option<&[u8]>,
 ) -> &'static str {
-    if method == "DELETE"
+    if method.eq_ignore_ascii_case("DELETE")
         || (provider == "gmail"
             && path
                 .split('?')

@@ -1,5 +1,15 @@
 [
   {
+    "name": "mixed case calendar deletion with ordinary body",
+    "provider": "google-calendar",
+    "method": "dElEtE",
+    "path": "/calendar/v3/calendars/primary/events/event-id",
+    "body": "{}",
+    "kind": "destructive",
+    "ordinary": "update_event",
+    "destructive": "delete_event"
+  },
+  {
     "name": "calendar PATCH body 0",
     "provider": "google-calendar",
     "method": "PATCH",
