@@ -42,6 +42,8 @@ const ALLOWED_FILES: Record<string, string> = {
   "apps/github-app.ts": ANOTHER_PRODUCTS_WORD,
   "apps/github.ts": ANOTHER_PRODUCTS_WORD,
   "apps/google-admin.ts": ANOTHER_PRODUCTS_WORD,
+  "apps/google-cloud-pubsub.ts": ANOTHER_PRODUCTS_WORD,
+  "apps/google-service-account.ts": ANOTHER_PRODUCTS_WORD,
   "apps/google-keep.ts": ANOTHER_PRODUCTS_WORD,
   "apps/heyreach.ts": ANOTHER_PRODUCTS_WORD,
   "apps/jira.ts": ANOTHER_PRODUCTS_WORD,

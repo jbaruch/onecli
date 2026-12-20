@@ -250,6 +250,8 @@ const HELD = new Set([
   // never claimed. Holding it keeps that a deliberate choice for an API
   // that moves money, not an inherited one.
   "stripe",
+  // Budget ingestion needs only pull and acknowledge. All GETs use the service level.
+  "google-cloud-pubsub",
   // The read_all tool covers Trakt GETs; unlisted requests use the service level.
   "trakt",
   // `unlisted: "block"`: the database front door judges every statement as

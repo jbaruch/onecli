@@ -4849,6 +4849,30 @@
       ]
     }
   },
+  "google-cloud-pubsub": {
+    "acknowledge_messages": {
+      "hosts": [
+        "pubsub.googleapis.com"
+      ],
+      "paths": [
+        "/v1/projects/*/subscriptions/*:acknowledge"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "pull_messages": {
+      "hosts": [
+        "pubsub.googleapis.com"
+      ],
+      "paths": [
+        "/v1/projects/*/subscriptions/*:pull"
+      ],
+      "methods": [
+        "POST"
+      ]
+    }
+  },
   "google-contacts": {
     "create_contact": {
       "hosts": [
