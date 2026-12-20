@@ -13,6 +13,7 @@ import { jira } from "./jira";
 import { googleAdmin } from "./google-admin";
 import { googleAnalytics } from "./google-analytics";
 import { googleCalendar } from "./google-calendar";
+import { googleCloudPubsub } from "./google-cloud-pubsub";
 import { googleChat } from "./google-chat";
 import { googleClassroom } from "./google-classroom";
 import { googleContacts } from "./google-contacts";
@@ -102,6 +103,7 @@ const staticApps: AppDefinition[] = [
   docker,
   youtube,
   vertexAi,
+  googleCloudPubsub,
   todoist,
   cloudflare,
   flyio,

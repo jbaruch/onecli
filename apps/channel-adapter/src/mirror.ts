@@ -423,6 +423,7 @@ const PROVIDER_DOMAINS: Record<string, string> = {
   jira: "www.atlassian.com",
   confluence: "www.atlassian.com",
   "vertex-ai": "cloud.google.com",
+  "google-cloud-pubsub": "cloud.google.com",
   "mongodb-atlas": "mongodb.com",
   datadog: "datadoghq.com",
   "microsoft-word": "microsoft.com",
