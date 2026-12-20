@@ -1415,6 +1415,27 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    // A Google Cloud service account for Pub/Sub alone: its token goes to the
+    // Pub/Sub REST API and nowhere else. Refresh re-mints from the stored key
+    // (credentials type "service_account"), like Vertex AI's.
+    AppProvider {
+        provider: "google-cloud-pubsub",
+        display_name: "Google Cloud Pub/Sub",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("pubsub.googleapis.com"),
+            path_prefix: Some("/v1/projects/"),
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&GOOGLE_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     AppProvider {
         provider: "todoist",
         display_name: "Todoist",
@@ -5663,6 +5684,35 @@ mod tests {
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
                 value: "Bearer ya29.test".to_string().into(),
+            }]
+        );
+    }
+
+    // ── Google Cloud Pub/Sub ─────────────────────────────────────────────
+
+    #[test]
+    fn google_cloud_pubsub_injects_a_bearer_on_its_rest_api_only() {
+        assert_eq!(
+            provider_for_host_and_path(
+                "pubsub.googleapis.com",
+                "/v1/projects/p/subscriptions/mini-spend:pull"
+            ),
+            Some(("google-cloud-pubsub", "Google Cloud Pub/Sub"))
+        );
+        assert_eq!(
+            provider_for_host_and_path("pubsub.googleapis.com", "/v1beta2/projects/p/topics"),
+            None
+        );
+        assert!(providers_for_host("pubsub.googleapis.com.evil.test").is_empty());
+        let rules =
+            build_app_injection_rules("google-cloud-pubsub", "pubsub.googleapis.com", "fixture");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, "/v1/projects/*");
+        assert_eq!(
+            rules[0].1,
+            vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer fixture".to_string().into(),
             }]
         );
     }
