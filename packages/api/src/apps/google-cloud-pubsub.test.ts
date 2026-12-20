@@ -13,7 +13,7 @@ const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   publicKeyEncoding: { type: "spki", format: "pem" },
 });
 const fields = {
-  clientEmail: "reader@fixture-project.iam.gserviceaccount.com",
+  clientEmail: "sa@proj.iam.gserviceaccount.com",
   projectId: "fixture-project",
   privateKey,
 };
