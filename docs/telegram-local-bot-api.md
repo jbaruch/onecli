@@ -54,8 +54,9 @@ against the cloud.
    same path to concurrent callers, so serialize getFile and the claim per
    bot and file ID. While a claim is outstanding, return `409` without
    forwarding. The caller retries getFile after acknowledgment or expiry
-   releases it. Accept only a regular file in this bot's download subtree. Resolve relative to an open directory
-   descriptor with `openat2` beneath-only, no symlinks or mount crossings.
+   releases it. Accept only a regular file in this bot's download subtree.
+   Resolve relative to an open directory descriptor with `openat2`
+   beneath-only, no symlinks or mount crossings.
    Reject traversal and hard links. Atomically claim the file in a private
    directory under `--dir` and verify its device and inode before serving it.
    Return `file_path: onecli/<random-handle>` bound to the vault and bot.
