@@ -40,6 +40,9 @@ configured ID for `nanoclaw-host-telegram`, the exact HTTPS host
 For a bot switched to local mode, replace the placeholder with its token
 and send directly to the fixed loopback listener. Keep general proxy
 access to loopback blocked. Reject local-path and `file:` uploads.
+Reject `setWebhook`, matched case-insensitively like Telegram, with `403`
+before forwarding. NanoClaw polls, and local-mode webhooks would connect
+from inside the gateway, outside the proxy's destination checks.
 Other identities and hosted bots retain their existing policy and routing.
 If the child fails readiness, report `503` and alert NanoClaw. Never retry
 against the cloud.
@@ -47,8 +50,11 @@ against the cloud.
 ## File contract
 
 1. Intercept local [getFile](https://core.telegram.org/bots/api#getfile).
-   Its absolute `file_path` can contain the token. Accept only a regular
-   file in this bot's download subtree. Resolve relative to an open directory
+   Its absolute `file_path` can contain the token. Telegram returns the
+   same path to concurrent callers, so serialize getFile and the claim per
+   bot and file ID. While a claim is outstanding, return `409` without
+   forwarding. The caller retries getFile after acknowledgment or expiry
+   releases it. Accept only a regular file in this bot's download subtree. Resolve relative to an open directory
    descriptor with `openat2` beneath-only, no symlinks or mount crossings.
    Reject traversal and hard links. Atomically claim the file in a private
    directory under `--dir` and verify its device and inode before serving it.
@@ -77,7 +83,7 @@ forward them upstream. Return fixed errors without paths or secrets.
 | 403    | Wrong identity, missing grant or unsafe path |
 | 404    | Unknown, missing or expired file             |
 | 407    | Proxy authentication required                |
-| 409    | Reader active or acknowledgment too early    |
+| 409    | Claim or reader active, or ack too early     |
 | 413    | File over the cap                            |
 | 502    | Invalid server response                      |
 | 503    | Local service unavailable                    |
@@ -90,6 +96,8 @@ Ship OneCLI first. NanoClaw then adds both scripts and the
 for each main and pool bot. Pause polling, sends and heartbeat, drain
 downloads and preserve the update offset before either move. Keep other
 clients of that bot off the hosted API throughout local operation.
+Bot 8460672283 is also granted to eufy-time-lapse: before `logOut`, the move
+script flags it so the operator keeps it hosted or pauses Eufy throughout.
 
 - **Move.** Probe the local listener without a bot login. With hosted
   routing still active, call [logOut](https://core.telegram.org/bots/api#logout)
