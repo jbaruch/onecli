@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use ipnet::IpNet;
-use tracing::warn;
+use tracing::{info, warn};
 
 const EXEMPT_PEERS_ENV: &str = "GATEWAY_THROTTLE_EXEMPT_PEERS";
 
@@ -127,11 +127,43 @@ pub struct Throttle {
     exempt_peers: Vec<IpNet>,
 }
 
-/// The one throttle of this gateway process.
-pub static THROTTLE: LazyLock<Throttle> = LazyLock::new(|| {
-    let peers = std::env::var(EXEMPT_PEERS_ENV).unwrap_or_default();
-    Throttle::with_exempt_peers(MAX_ADDRESSES, &peers)
+static THROTTLE: LazyLock<Result<Throttle, String>> = LazyLock::new(|| {
+    let peers = match std::env::var(EXEMPT_PEERS_ENV) {
+        Ok(peers) => peers,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(format!(
+                "{EXEMPT_PEERS_ENV} contains invalid UTF-8: {value:?}"
+            ));
+        }
+    };
+    let throttle = Throttle::with_exempt_peers(MAX_ADDRESSES, &peers)?;
+    if !throttle.exempt_peers.is_empty() {
+        let peers = throttle
+            .exempt_peers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!(exempt_peers = %peers, "loaded {EXEMPT_PEERS_ENV}");
+    }
+    Ok(throttle)
 });
+
+/// Load the process-wide throttle at startup, before serving requests.
+pub fn initialize() -> anyhow::Result<()> {
+    LazyLock::force(&THROTTLE)
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| anyhow::Error::msg(error.clone()))
+}
+
+/// The process-wide throttle validated at gateway startup.
+pub fn throttle() -> &'static Throttle {
+    THROTTLE
+        .as_ref()
+        .expect("valid gateway throttle configuration")
+}
 
 impl Throttle {
     pub fn new(max_addresses: usize) -> Self {
@@ -143,22 +175,22 @@ impl Throttle {
         }
     }
 
-    fn with_exempt_peers(max_addresses: usize, peers: &str) -> Self {
+    fn with_exempt_peers(max_addresses: usize, peers: &str) -> Result<Self, String> {
         let mut throttle = Self::new(max_addresses);
         for peer in peers
             .split(',')
             .map(str::trim)
             .filter(|peer| !peer.is_empty())
         {
-            match peer
+            let net = peer
                 .parse::<IpNet>()
                 .or_else(|_| peer.parse::<IpAddr>().map(IpNet::from))
-            {
-                Ok(net) => throttle.exempt_peers.push(net),
-                Err(_) => warn!(peer = %peer, "{EXEMPT_PEERS_ENV}: ignoring invalid entry"),
-            }
+                .map_err(|_| {
+                    format!("{EXEMPT_PEERS_ENV}: invalid entry {peer:?}, expected an IP address or CIDR")
+                })?;
+            throttle.exempt_peers.push(net.trunc());
         }
-        throttle
+        Ok(throttle)
     }
 
     fn is_exempt(&self, ip: IpAddr) -> bool {
@@ -294,10 +326,8 @@ mod tests {
 
     #[test]
     fn exempt_peers_are_logged_without_using_throttle_buckets() {
-        let t = Throttle::with_exempt_peers(
-            10,
-            " 172.24.0.1, 10.0.0.0/30, fd00::/64, ,invalid, 10.0.0.4/33 ",
-        );
+        let t = Throttle::with_exempt_peers(10, " 172.24.0.1, 10.0.0.0/30, fd00::/64, , ")
+            .expect("valid exempt peers");
         let now = Instant::now();
         for peer in ["172.24.0.1", "10.0.0.3", "fd00::1"] {
             let peer = peer.parse().unwrap();
@@ -320,7 +350,7 @@ mod tests {
 
     #[test]
     fn twenty_refusals_in_the_window_block_for_five_minutes() {
-        let t = Throttle::with_exempt_peers(10, "");
+        let t = Throttle::with_exempt_peers(10, "").expect("empty exempt list is valid");
         let start = Instant::now();
         for i in 0..LIMIT - 1 {
             t.refused(

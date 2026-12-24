@@ -119,7 +119,7 @@ impl FrontDoor {
         // The same count of refused credentials by address as the proxy's
         // door, so guessing tokens here is no cheaper than there. A blocked
         // address is refused before its token is asked for.
-        let throttle = &dbproxy::throttle::THROTTLE;
+        let throttle = dbproxy::throttle::throttle();
         let now = std::time::Instant::now();
         if let Some(secs) = throttle.blocked(client.ip(), now) {
             throttle.refused(client.ip(), dbproxy::throttle::Refusal::Throttled, now);
