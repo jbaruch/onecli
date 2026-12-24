@@ -24,7 +24,10 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use ipnet::IpNet;
 use tracing::warn;
+
+const EXEMPT_PEERS_ENV: &str = "GATEWAY_THROTTLE_EXEMPT_PEERS";
 
 /// Refusals in one window that block the address.
 pub const LIMIT: u32 = 20;
@@ -121,10 +124,14 @@ pub struct Throttle {
     entries: DashMap<IpAddr, Entry>,
     max_addresses: usize,
     refused: [AtomicU64; 5],
+    exempt_peers: Vec<IpNet>,
 }
 
 /// The one throttle of this gateway process.
-pub static THROTTLE: LazyLock<Throttle> = LazyLock::new(|| Throttle::new(MAX_ADDRESSES));
+pub static THROTTLE: LazyLock<Throttle> = LazyLock::new(|| {
+    let peers = std::env::var(EXEMPT_PEERS_ENV).unwrap_or_default();
+    Throttle::with_exempt_peers(MAX_ADDRESSES, &peers)
+});
 
 impl Throttle {
     pub fn new(max_addresses: usize) -> Self {
@@ -132,21 +139,47 @@ impl Throttle {
             entries: DashMap::new(),
             max_addresses,
             refused: Default::default(),
+            exempt_peers: Vec::new(),
         }
+    }
+
+    fn with_exempt_peers(max_addresses: usize, peers: &str) -> Self {
+        let mut throttle = Self::new(max_addresses);
+        for peer in peers
+            .split(',')
+            .map(str::trim)
+            .filter(|peer| !peer.is_empty())
+        {
+            match peer
+                .parse::<IpNet>()
+                .or_else(|_| peer.parse::<IpAddr>().map(IpNet::from))
+            {
+                Ok(net) => throttle.exempt_peers.push(net),
+                Err(_) => warn!(peer = %peer, "{EXEMPT_PEERS_ENV}: ignoring invalid entry"),
+            }
+        }
+        throttle
+    }
+
+    fn is_exempt(&self, ip: IpAddr) -> bool {
+        self.exempt_peers.iter().any(|net| net.contains(&ip))
     }
 
     /// The seconds left on the address's block, or `None` when it may go on.
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        if self.is_exempt(ip) {
+            return None;
+        }
         let until = self.entries.get(&ip)?.blocked_until?;
         let left = until.checked_duration_since(now).filter(|d| !d.is_zero())?;
         Some(left.as_secs().max(1))
     }
 
-    /// Count one refusal from `ip`. Logs the kind and the address, and
-    /// blocks the address once it reaches the limit inside the window.
+    /// Log and count the refusal by kind. For peers subject to the throttle,
+    /// block the address once it reaches the limit inside the window.
     pub fn refused(&self, ip: IpAddr, kind: Refusal, now: Instant) {
         self.count(kind);
-        if matches!(kind, Refusal::Throttled | Refusal::Stopped) {
+        if matches!(kind, Refusal::Throttled | Refusal::Stopped) || self.is_exempt(ip) {
             return;
         }
         if !self.entries.contains_key(&ip) && self.entries.len() >= self.max_addresses {
@@ -260,8 +293,34 @@ mod tests {
     }
 
     #[test]
+    fn exempt_peers_are_logged_without_using_throttle_buckets() {
+        let t = Throttle::with_exempt_peers(
+            10,
+            " 172.24.0.1, 10.0.0.0/30, fd00::/64, ,invalid, 10.0.0.4/33 ",
+        );
+        let now = Instant::now();
+        for peer in ["172.24.0.1", "10.0.0.3", "fd00::1"] {
+            let peer = peer.parse().unwrap();
+            for _ in 0..LIMIT {
+                t.refused(peer, Refusal::Missing, now);
+            }
+            assert_eq!(t.blocked(peer, now), None);
+        }
+        assert!(t.is_empty());
+        assert_eq!(t.refused_count(Refusal::Missing), u64::from(3 * LIMIT));
+
+        for peer in ["172.24.0.2", "10.0.0.4", "fd00:0:0:1::1"] {
+            let peer = peer.parse().unwrap();
+            for _ in 0..LIMIT {
+                t.refused(peer, Refusal::Missing, now);
+            }
+            assert_eq!(t.blocked(peer, now), Some(BLOCK.as_secs()));
+        }
+    }
+
+    #[test]
     fn twenty_refusals_in_the_window_block_for_five_minutes() {
-        let t = Throttle::new(10);
+        let t = Throttle::with_exempt_peers(10, "");
         let start = Instant::now();
         for i in 0..LIMIT - 1 {
             t.refused(

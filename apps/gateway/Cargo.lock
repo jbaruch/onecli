@@ -3036,6 +3036,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "inject",
+ "ipnet",
  "percent-encoding",
  "policy",
  "policy-engine",
