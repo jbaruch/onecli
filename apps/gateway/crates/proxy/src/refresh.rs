@@ -284,7 +284,8 @@ pub(crate) async fn refresh_oauth_token(
                 return RefreshOutcome::PersistenceFailed;
             }
             Err(e) => {
-                debug!(provider = %provider, error = ?e, "token refresh failed");
+                // The error names the status and provider error code only, never a token.
+                warn!(provider = %provider, error = ?e, "token refresh failed");
                 return RefreshOutcome::Unavailable;
             }
         };

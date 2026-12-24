@@ -544,7 +544,7 @@ static FATHOM_REFRESH: RefreshConfig = RefreshConfig {
 /// Refresh config for X (Twitter) OAuth API (uses Basic auth for client credentials).
 static X_REFRESH: RefreshConfig = RefreshConfig {
     endpoint: TokenEndpoint::Fixed {
-        url: "https://api.x.com/2/oauth2/token",
+        url: X_TOKEN_URL,
         alternates: &[],
     },
     requested_lifetimes: None,
@@ -3549,7 +3549,14 @@ enum TokenClient {
     /// The connection's own credential (a service-account key, a
     /// client-credentials pair). A refused client IS the dead credential.
     Connection,
+    /// X's OAuth app on a refresh grant. Like [`TokenClient::App`], but X
+    /// answers a spent or revoked refresh token with `invalid_request`
+    /// ("Value passed for the token was invalid.") instead of `invalid_grant`.
+    XApp,
 }
+
+/// The token endpoint of X's OAuth app, which gets [`TokenClient::XApp`].
+const X_TOKEN_URL: &str = "https://api.x.com/2/oauth2/token";
 
 /// A token endpoint's refusal (RFC 6749 section 5.2) as an error: a
 /// [`CredentialRevoked`] when only a reconnect can fix it, an opaque error
@@ -3589,6 +3596,12 @@ fn token_endpoint_error(
 ///   only when the client is the connection's own credential
 ///   ([`TokenClient::Connection`]).
 ///
+/// - `invalid_request` from X's refresh grant ([`TokenClient::XApp`]): X's
+///   spelling of `invalid_grant` for a refresh token that was spent or revoked
+///   (typically by a newer authorization of the same X client and user).
+///   Anywhere else `invalid_request` stays transient: it usually means the
+///   request, not the credential, was malformed.
+///
 /// `access_denied` and `unauthorized_client` are deliberately transient: at
 /// a client-credentials or service-account endpoint they mean an IP access
 /// list or a domain-wide delegation setting refused the request, which an
@@ -3603,6 +3616,7 @@ fn token_refusal_is_permanent(
     match error {
         Some("invalid_grant") => !description.contains("reasonable timeframe"),
         Some("bad_refresh_token") => true,
+        Some("invalid_request") => client == TokenClient::XApp,
         Some("invalid_client" | "deleted_client" | "disabled_client") => own_client,
         Some(code) if RFC6749_TOKEN_ERRORS.contains(&code) => false,
         _ => own_client && status == reqwest::StatusCode::UNAUTHORIZED,
@@ -3881,7 +3895,14 @@ pub async fn refresh_access_token(
     let access_token = body
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| token_endpoint_error("token refresh", TokenClient::App, status, &body))?
+        .ok_or_else(|| {
+            let client = if token_url == X_TOKEN_URL {
+                TokenClient::XApp
+            } else {
+                TokenClient::App
+            };
+            token_endpoint_error("token refresh", client, status, &body)
+        })?
         .to_string();
 
     let new_refresh_token = body
@@ -8249,6 +8270,21 @@ Some("https://test.salesforce.com/services/oauth2/token")
         let conn = TokenClient::Connection;
         let app = TokenClient::App;
         let bad_request = StatusCode::BAD_REQUEST;
+
+        // X's refresh grant says `invalid_request` for a dead refresh token;
+        // no other client treats it as more than a malformed request.
+        let x_dead = json!({
+            "error": "invalid_request",
+            "error_description": "Value passed for the token was invalid."
+        });
+        assert!(permanent(TokenClient::XApp, bad_request, x_dead.clone()));
+        assert!(!permanent(app, bad_request, x_dead.clone()));
+        assert!(!permanent(conn, bad_request, x_dead));
+        assert!(!permanent(
+            TokenClient::XApp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "temporarily_unavailable" })
+        ));
 
         // A deleted, disabled or expired key (Google: "Invalid JWT
         // Signature."), a revoked refresh token.
