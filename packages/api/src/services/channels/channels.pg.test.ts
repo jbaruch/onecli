@@ -1,3 +1,5 @@
+import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -31,6 +33,7 @@ import { proofDatabaseUrl } from "../../testing/pg-proof.js";
  */
 
 const PROOF_URL = proofDatabaseUrl();
+const fleetSchema = `channels_${randomUUID().replaceAll("-", "")}`;
 
 type Db = typeof import("@onecli/db").db;
 type Integrations = typeof import("./channel-integration-service");
@@ -282,7 +285,6 @@ const startGatewayFake = (): Promise<string> =>
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
 const reset = async () => {
-  // Prefix-fenced: the proof database is shared with the other pg suites.
   await db.auditLog.deleteMany({ where: { userId: { startsWith: P } } });
   await db.channelAdapter.deleteMany({
     // Token-prefix catches the seeded callers; NAME-prefix catches mint-path
@@ -307,16 +309,6 @@ const reset = async () => {
   });
   await db.policyRuleV2.deleteMany({ where: { logicalId: { startsWith: P } } });
   await db.secret.deleteMany({ where: { name: { startsWith: P } } });
-};
-
-const dropAll = async () => {
-  await reset();
-  await db.organizationMember.deleteMany({
-    where: { organizationId: { in: [ORG, OTHER_ORG] } },
-  });
-  await db.workspace.deleteMany({ where: { id: { startsWith: P } } });
-  await db.organization.deleteMany({ where: { id: { startsWith: P } } });
-  await db.user.deleteMany({ where: { id: { startsWith: P } } });
 };
 
 /** An adapter caller for the owner-scoped feeds. One live adapter ⇒ fair
@@ -565,7 +557,11 @@ beforeAll(async () => {
   const cdnUrl = await startCdnFake();
   const gatewayUrl = await startGatewayFake();
 
-  process.env.DATABASE_URL = PROOF_URL;
+  // Ownership counts and claims the entire fleet, including live adapters.
+  // Give those queries a migrated schema containing only this file's fixtures.
+  const url = new URL(PROOF_URL);
+  url.searchParams.set("schema", fleetSchema);
+  vi.stubEnv("DATABASE_URL", url.href);
   // Pin the edition BEFORE any dynamic import below loads `lib/env`: this
   // suite's assertions are onprem semantics (factory AES crypto, flat-team
   // access — no roleResolver). Vitest isolates the module graph per file but
@@ -586,6 +582,7 @@ beforeAll(async () => {
   process.env.OPENAI_API_BASE_URL = slackUrl;
 
   ({ db } = await import("@onecli/db"));
+  execSync("pnpm --filter @onecli/db exec prisma migrate deploy");
   integrations = await import("./channel-integration-service");
   agentChannels = await import("./agent-channel-service");
   ingestion = await import("./channel-ingestion-service");
@@ -606,7 +603,6 @@ beforeAll(async () => {
     await import("../attachments/pg-blob-store");
   initAttachmentStore(pgAttachmentBlobStore);
 
-  await dropAll();
   await db.organization.createMany({
     data: [
       { id: ORG, name: ORG, slug: ORG },
@@ -677,7 +673,7 @@ beforeAll(async () => {
       },
     ],
   });
-});
+}, 60_000);
 
 beforeEach(async () => {
   if (!PROOF_URL) return;
@@ -697,8 +693,14 @@ beforeEach(async () => {
 
 afterAll(async () => {
   if (!PROOF_URL) return;
-  await dropAll();
-  await db.$disconnect();
+  try {
+    await db?.$executeRawUnsafe(
+      `DROP SCHEMA IF EXISTS "${fleetSchema}" CASCADE`,
+    );
+  } finally {
+    await db?.$disconnect();
+    vi.unstubAllEnvs();
+  }
   await new Promise((resolve) => slackServer.close(resolve));
   await new Promise((resolve) => cdnServer.close(resolve));
   await new Promise((resolve) => gatewayServer.close(resolve));

@@ -1,6 +1,14 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import { proofDatabaseUrl } from "../../testing/pg-proof.js";
 
@@ -418,7 +426,6 @@ describe.skipIf(!PROOF_URL)("reach — the guest lane", () => {
       event: mentionEvent("U-STRANGER", "C-PROJ", "1.1", "<@UBOT> hi"),
       eventId: "Ev-lazy-1",
     });
-    await settleDetached();
 
     // The waiting line, not the harsh not-linked refusal - and it NAMES
     // the decider and carries the dashboard link, so the room knows who to
@@ -449,9 +456,18 @@ describe.skipIf(!PROOF_URL)("reach — the guest lane", () => {
     });
     expect(grant.state).toBe("pending");
     expect(grant.subjectLabel).toBe("#proj-x");
-    expect(grant.cardRefs).toEqual([
-      { channel: "D-OWNER-IM", ts: "999.111", userId: OWNER },
-    ]);
+    await vi.waitFor(
+      async () => {
+        const { cardRefs } = await db.agentReachGrant.findUniqueOrThrow({
+          where: { id: grant.id },
+          select: { cardRefs: true },
+        });
+        expect(cardRefs).toEqual([
+          { channel: "D-OWNER-IM", ts: "999.111", userId: OWNER },
+        ]);
+      },
+      { timeout: 3_000 },
+    );
 
     // The card went out on the presence's own bot token, to the owner's IM.
     expect(slackCallsFor("conversations.open")).toHaveLength(1);
