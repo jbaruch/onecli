@@ -284,8 +284,14 @@ pub(crate) async fn refresh_oauth_token(
                 return RefreshOutcome::PersistenceFailed;
             }
             Err(e) => {
-                // The error names the status and provider error code only, never a token.
-                warn!(provider = %provider, error = ?e, "token refresh failed");
+                let refusal = e.downcast_ref::<apps::TokenEndpointRefusal>();
+                warn!(
+                    connection_id,
+                    provider,
+                    refusal = refusal.map(tracing::field::display),
+                    "token refresh failed"
+                );
+                debug!(error = ?e, "token refresh failure detail");
                 return RefreshOutcome::Unavailable;
             }
         };

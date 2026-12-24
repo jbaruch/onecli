@@ -3558,6 +3558,19 @@ enum TokenClient {
 /// The token endpoint of X's OAuth app, which gets [`TokenClient::XApp`].
 const X_TOKEN_URL: &str = "https://api.x.com/2/oauth2/token";
 
+/// Safe warning detail for a retryable token endpoint response.
+#[derive(Debug)]
+pub struct TokenEndpointRefusal {
+    status: reqwest::StatusCode,
+    code: &'static str,
+}
+
+impl std::fmt::Display for TokenEndpointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.status, self.code)
+    }
+}
+
 /// A token endpoint's refusal (RFC 6749 section 5.2) as an error: a
 /// [`CredentialRevoked`] when only a reconnect can fix it, an opaque error
 /// otherwise. `what` names the exchange for the log (`"token refresh"`).
@@ -3572,11 +3585,16 @@ fn token_endpoint_error(
         .get("error_description")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let detail = format!("{what} ({status}): {}", error.unwrap_or("no error code"));
     if token_refusal_is_permanent(client, status, error, description) {
+        let detail = format!("{what} ({status}): {}", error.unwrap_or("no error code"));
         anyhow::Error::new(CredentialRevoked { detail })
     } else {
-        anyhow::anyhow!("{detail}")
+        let code = RFC6749_TOKEN_ERRORS
+            .iter()
+            .copied()
+            .find(|known| Some(*known) == error)
+            .unwrap_or("unrecognized response");
+        anyhow::Error::msg(TokenEndpointRefusal { status, code })
     }
 }
 
@@ -3597,8 +3615,7 @@ fn token_endpoint_error(
 ///   ([`TokenClient::Connection`]).
 ///
 /// - `invalid_request` from X's refresh grant ([`TokenClient::XApp`]): X's
-///   spelling of `invalid_grant` for a refresh token that was spent or revoked
-///   (typically by a newer authorization of the same X client and user).
+///   HTTP 400 naming the token as invalid means the stored grant was refused.
 ///   Anywhere else `invalid_request` stays transient: it usually means the
 ///   request, not the credential, was malformed.
 ///
@@ -3616,7 +3633,13 @@ fn token_refusal_is_permanent(
     match error {
         Some("invalid_grant") => !description.contains("reasonable timeframe"),
         Some("bad_refresh_token") => true,
-        Some("invalid_request") => client == TokenClient::XApp,
+        Some("invalid_request") => {
+            client == TokenClient::XApp
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && description
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("Value passed for the token was invalid")
+        }
         Some("invalid_client" | "deleted_client" | "disabled_client") => own_client,
         Some(code) if RFC6749_TOKEN_ERRORS.contains(&code) => false,
         _ => own_client && status == reqwest::StatusCode::UNAUTHORIZED,
@@ -8256,6 +8279,23 @@ Some("https://test.salesforce.com/services/oauth2/token")
         e.is::<CredentialRevoked>()
     }
 
+    #[test]
+    fn retryable_refusal_warning_only_includes_recognized_codes() {
+        for (error, label) in [
+            ("invalid_scope", "invalid_scope"),
+            ("arbitrary provider text", "unrecognized response"),
+        ] {
+            let failure = token_endpoint_error(
+                "refresh",
+                TokenClient::XApp,
+                reqwest::StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": error, "error_description": "private detail" }),
+            );
+            let refusal = failure.downcast_ref::<TokenEndpointRefusal>().unwrap();
+            assert_eq!(refusal.to_string(), format!("400 Bad Request ({label})"));
+        }
+    }
+
     /// Token endpoint answers, as Google's service-account endpoint, MongoDB
     /// Atlas and RFC 6749 document them: only a dead credential is a
     /// reconnect. The clock, a rate limit, an admin setting or an outage
@@ -8279,7 +8319,17 @@ Some("https://test.salesforce.com/services/oauth2/token")
         });
         assert!(permanent(TokenClient::XApp, bad_request, x_dead.clone()));
         assert!(!permanent(app, bad_request, x_dead.clone()));
+        assert!(!permanent(
+            TokenClient::XApp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            x_dead.clone()
+        ));
         assert!(!permanent(conn, bad_request, x_dead));
+        assert!(!permanent(
+            TokenClient::XApp,
+            bad_request,
+            json!({ "error": "invalid_request", "error_description": "Missing grant_type" })
+        ));
         assert!(!permanent(
             TokenClient::XApp,
             StatusCode::SERVICE_UNAVAILABLE,
