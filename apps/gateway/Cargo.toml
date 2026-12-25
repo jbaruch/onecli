@@ -73,7 +73,6 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-ipnet = "2"
 jsonwebtoken = "9"
 # One `setrlimit` call at start (no core dumps of a process that holds
 # decrypted values). Already in the tree through tokio and others.

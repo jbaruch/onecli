@@ -24,10 +24,64 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use ipnet::IpNet;
 use tracing::{info, warn};
 
 const EXEMPT_PEERS_ENV: &str = "GATEWAY_THROTTLE_EXEMPT_PEERS";
+
+/// One `GATEWAY_THROTTLE_EXEMPT_PEERS` entry: an IP address or a CIDR block,
+/// stored with its host bits cleared. An address matches only within its own
+/// family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cidr {
+    network: IpAddr,
+    prefix: u32,
+}
+
+impl Cidr {
+    fn parse(entry: &str) -> Option<Self> {
+        let (addr, prefix) = match entry.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (entry, None),
+        };
+        let addr = addr.parse::<IpAddr>().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse::<u32>().ok().filter(|p| *p <= max)?
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            network: masked(addr, prefix),
+            prefix,
+        })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.network.is_ipv4() && masked(ip, self.prefix) == self.network
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// `addr` with every bit past the first `prefix` cleared.
+fn masked(addr: IpAddr, prefix: u32) -> IpAddr {
+    match addr {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            IpAddr::from((u32::from(a) & mask).to_be_bytes())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            IpAddr::from((u128::from(a) & mask).to_be_bytes())
+        }
+    }
+}
 
 /// Refusals in one window that block the address.
 pub const LIMIT: u32 = 20;
@@ -124,7 +178,7 @@ pub struct Throttle {
     entries: DashMap<IpAddr, Entry>,
     max_addresses: usize,
     refused: [AtomicU64; 5],
-    exempt_peers: Vec<IpNet>,
+    exempt_peers: Vec<Cidr>,
 }
 
 static THROTTLE: LazyLock<Result<Throttle, String>> = LazyLock::new(|| {
@@ -182,19 +236,18 @@ impl Throttle {
             .map(str::trim)
             .filter(|peer| !peer.is_empty())
         {
-            let net = peer
-                .parse::<IpNet>()
-                .or_else(|_| peer.parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_| {
-                    format!("{EXEMPT_PEERS_ENV}: invalid entry {peer:?}, expected an IP address or CIDR")
-                })?;
-            throttle.exempt_peers.push(net.trunc());
+            let net = Cidr::parse(peer).ok_or_else(|| {
+                format!(
+                    "{EXEMPT_PEERS_ENV}: invalid entry {peer:?}, expected an IP address or CIDR"
+                )
+            })?;
+            throttle.exempt_peers.push(net);
         }
         Ok(throttle)
     }
 
     fn is_exempt(&self, ip: IpAddr) -> bool {
-        self.exempt_peers.iter().any(|net| net.contains(&ip))
+        self.exempt_peers.iter().any(|net| net.contains(ip))
     }
 
     /// The seconds left on the address's block, or `None` when it may go on.
@@ -322,6 +375,29 @@ mod tests {
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, last])
+    }
+
+    #[test]
+    fn exempt_entries_parse_as_masked_blocks_of_their_own_family() {
+        let cidr = |entry: &str| Cidr::parse(entry).map(|c| c.to_string());
+        assert_eq!(cidr("172.24.0.1").as_deref(), Some("172.24.0.1/32"));
+        assert_eq!(cidr("10.0.0.3/30").as_deref(), Some("10.0.0.0/30"));
+        assert_eq!(cidr("0.0.0.0/0").as_deref(), Some("0.0.0.0/0"));
+        assert_eq!(cidr("fd00::1/64").as_deref(), Some("fd00::/64"));
+        assert_eq!(cidr("::/0").as_deref(), Some("::/0"));
+        for bad in [
+            "invalid",
+            "10.0.0.4/33",
+            "fd00::/129",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "/8",
+        ] {
+            assert_eq!(Cidr::parse(bad), None, "{bad}");
+        }
+        let all_v4 = Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(all_v4.contains("192.0.2.1".parse().unwrap()));
+        assert!(!all_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
     }
 
     #[test]
