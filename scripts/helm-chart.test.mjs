@@ -273,6 +273,8 @@ const ROTATION_ONLY =
   "set only while rotating the key pepper, through api.extraEnv and gateway.extraEnv";
 const KEY_ROTATION_ONLY =
   "set only while rotating the encryption key, through api.extraEnv, web.extraEnv and gateway.extraEnv";
+const LOCAL_BRIDGE =
+  "exempts the peer of a shared local Docker bridge from the credential-refusal throttle, a compose topology; set it through gateway.extraEnv if a cluster needs it";
 const INTENTIONAL_GAPS = {
   api: {
     APP_URL: SINGLE_ORIGIN,
@@ -304,6 +306,7 @@ const INTENTIONAL_GAPS = {
     SECRET_ENCRYPTION_KEYS_OLD: KEY_ROTATION_ONLY,
     GATEWAY_TLS_CERT_FILE: TLS_FILES,
     GATEWAY_TLS_KEY_FILE: TLS_FILES,
+    GATEWAY_THROTTLE_EXEMPT_PEERS: LOCAL_BRIDGE,
   },
 };
 const CHART_FILE = {
