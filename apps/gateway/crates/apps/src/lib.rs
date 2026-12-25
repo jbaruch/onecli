@@ -8279,6 +8279,25 @@ Some("https://test.salesforce.com/services/oauth2/token")
         e.is::<CredentialRevoked>()
     }
 
+    /// The gateway logs a failed refresh's outermost message at WARN, so a
+    /// failure before the token endpoint answers must name its cause without
+    /// echoing the refresh token.
+    #[tokio::test]
+    async fn refresh_failure_message_names_the_missing_client_setting() {
+        let failure = refresh_access_token(
+            &X_REFRESH,
+            "refresh-token-secret",
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap_err();
+        let message = failure.to_string();
+        assert_eq!(message, "X_CLIENT_ID env var not set");
+        assert!(!message.contains("refresh-token-secret"));
+    }
+
     #[test]
     fn retryable_refusal_warning_only_includes_recognized_codes() {
         for (error, label) in [
