@@ -3758,15 +3758,10 @@ pub async fn refresh_access_token(
             connection_client("client_secret")?,
         )
     } else {
-        let resolve = |byoc: Option<&str>, env| {
-            byoc.map(str::to_owned).map_or_else(
-                || std::env::var(env).map_err(|_| anyhow::anyhow!("{env} env var not set")),
-                Ok,
-            )
-        };
+        let env = |name: &str| std::env::var(name).ok();
         (
-            resolve(byoc_client_id, config.client_id_env)?,
-            resolve(byoc_client_secret, config.client_secret_env)?,
+            oauth_client_value(byoc_client_id, config.client_id_env, env)?,
+            oauth_client_value(byoc_client_secret, config.client_secret_env, env)?,
         )
     };
 
@@ -3945,6 +3940,20 @@ pub async fn refresh_access_token(
         .as_secs() as i64;
 
     Ok((access_token, now + expires_in, new_refresh_token))
+}
+
+/// One OAuth client value for a refresh: the workspace's own (BYOC) value
+/// when it has one, else the platform's from the `env` setting read through
+/// `lookup`. A missing value names the setting, never a credential.
+fn oauth_client_value(
+    byoc: Option<&str>,
+    env: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    match byoc {
+        Some(value) => Ok(value.to_owned()),
+        None => lookup(env).ok_or_else(|| anyhow::anyhow!("{env} env var not set")),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -8280,22 +8289,26 @@ Some("https://test.salesforce.com/services/oauth2/token")
     }
 
     /// The gateway logs a failed refresh's outermost message at WARN, so a
-    /// failure before the token endpoint answers must name its cause without
-    /// echoing the refresh token.
-    #[tokio::test]
-    async fn refresh_failure_message_names_the_missing_client_setting() {
-        let failure = refresh_access_token(
-            &X_REFRESH,
-            "refresh-token-secret",
-            None,
-            None,
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap_err();
-        let message = failure.to_string();
-        assert_eq!(message, "X_CLIENT_ID env var not set");
-        assert!(!message.contains("refresh-token-secret"));
+    /// missing OAuth client setting must name the setting, and a workspace's
+    /// own value must win without consulting the setting at all.
+    #[test]
+    fn oauth_client_value_names_a_missing_setting() {
+        let failure = oauth_client_value(None, "X_CLIENT_ID", |_| None).unwrap_err();
+        assert_eq!(failure.to_string(), "X_CLIENT_ID env var not set");
+
+        let platform = |name: &str| match name {
+            "X_CLIENT_ID" => Some("platform-id".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            oauth_client_value(None, "X_CLIENT_ID", platform).unwrap(),
+            "platform-id"
+        );
+        let unused = |_: &str| -> Option<String> { panic!("BYOC value must win") };
+        assert_eq!(
+            oauth_client_value(Some("workspace-id"), "X_CLIENT_ID", unused).unwrap(),
+            "workspace-id"
+        );
     }
 
     #[test]
