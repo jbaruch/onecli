@@ -24,7 +24,64 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use tracing::warn;
+use tracing::{info, warn};
+
+const EXEMPT_PEERS_ENV: &str = "GATEWAY_THROTTLE_EXEMPT_PEERS";
+
+/// One `GATEWAY_THROTTLE_EXEMPT_PEERS` entry: an IP address or a CIDR block,
+/// stored with its host bits cleared. An address matches only within its own
+/// family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cidr {
+    network: IpAddr,
+    prefix: u32,
+}
+
+impl Cidr {
+    fn parse(entry: &str) -> Option<Self> {
+        let (addr, prefix) = match entry.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (entry, None),
+        };
+        let addr = addr.parse::<IpAddr>().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse::<u32>().ok().filter(|p| *p <= max)?
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            network: masked(addr, prefix),
+            prefix,
+        })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.network.is_ipv4() && masked(ip, self.prefix) == self.network
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// `addr` with every bit past the first `prefix` cleared.
+fn masked(addr: IpAddr, prefix: u32) -> IpAddr {
+    match addr {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            IpAddr::from((u32::from(a) & mask).to_be_bytes())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            IpAddr::from((u128::from(a) & mask).to_be_bytes())
+        }
+    }
+}
 
 /// Refusals in one window that block the address.
 pub const LIMIT: u32 = 20;
@@ -121,10 +178,46 @@ pub struct Throttle {
     entries: DashMap<IpAddr, Entry>,
     max_addresses: usize,
     refused: [AtomicU64; 5],
+    exempt_peers: Vec<Cidr>,
 }
 
-/// The one throttle of this gateway process.
-pub static THROTTLE: LazyLock<Throttle> = LazyLock::new(|| Throttle::new(MAX_ADDRESSES));
+static THROTTLE: LazyLock<Result<Throttle, String>> = LazyLock::new(|| {
+    let peers = match std::env::var(EXEMPT_PEERS_ENV) {
+        Ok(peers) => peers,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(format!(
+                "{EXEMPT_PEERS_ENV} contains invalid UTF-8: {value:?}"
+            ));
+        }
+    };
+    let throttle = Throttle::with_exempt_peers(MAX_ADDRESSES, &peers)?;
+    if !throttle.exempt_peers.is_empty() {
+        let peers = throttle
+            .exempt_peers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!(exempt_peers = %peers, "loaded {EXEMPT_PEERS_ENV}");
+    }
+    Ok(throttle)
+});
+
+/// Load the process-wide throttle at startup, before serving requests.
+pub fn initialize() -> anyhow::Result<()> {
+    LazyLock::force(&THROTTLE)
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| anyhow::Error::msg(error.clone()))
+}
+
+/// The process-wide throttle validated at gateway startup.
+pub fn throttle() -> &'static Throttle {
+    THROTTLE
+        .as_ref()
+        .expect("valid gateway throttle configuration")
+}
 
 impl Throttle {
     pub fn new(max_addresses: usize) -> Self {
@@ -132,21 +225,46 @@ impl Throttle {
             entries: DashMap::new(),
             max_addresses,
             refused: Default::default(),
+            exempt_peers: Vec::new(),
         }
+    }
+
+    fn with_exempt_peers(max_addresses: usize, peers: &str) -> Result<Self, String> {
+        let mut throttle = Self::new(max_addresses);
+        for peer in peers
+            .split(',')
+            .map(str::trim)
+            .filter(|peer| !peer.is_empty())
+        {
+            let net = Cidr::parse(peer).ok_or_else(|| {
+                format!(
+                    "{EXEMPT_PEERS_ENV}: invalid entry {peer:?}, expected an IP address or CIDR"
+                )
+            })?;
+            throttle.exempt_peers.push(net);
+        }
+        Ok(throttle)
+    }
+
+    fn is_exempt(&self, ip: IpAddr) -> bool {
+        self.exempt_peers.iter().any(|net| net.contains(ip))
     }
 
     /// The seconds left on the address's block, or `None` when it may go on.
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        if self.is_exempt(ip) {
+            return None;
+        }
         let until = self.entries.get(&ip)?.blocked_until?;
         let left = until.checked_duration_since(now).filter(|d| !d.is_zero())?;
         Some(left.as_secs().max(1))
     }
 
-    /// Count one refusal from `ip`. Logs the kind and the address, and
-    /// blocks the address once it reaches the limit inside the window.
+    /// Log and count the refusal by kind. For peers subject to the throttle,
+    /// block the address once it reaches the limit inside the window.
     pub fn refused(&self, ip: IpAddr, kind: Refusal, now: Instant) {
         self.count(kind);
-        if matches!(kind, Refusal::Throttled | Refusal::Stopped) {
+        if matches!(kind, Refusal::Throttled | Refusal::Stopped) || self.is_exempt(ip) {
             return;
         }
         if !self.entries.contains_key(&ip) && self.entries.len() >= self.max_addresses {
@@ -260,8 +378,55 @@ mod tests {
     }
 
     #[test]
+    fn exempt_entries_parse_as_masked_blocks_of_their_own_family() {
+        let cidr = |entry: &str| Cidr::parse(entry).map(|c| c.to_string());
+        assert_eq!(cidr("172.24.0.1").as_deref(), Some("172.24.0.1/32"));
+        assert_eq!(cidr("10.0.0.3/30").as_deref(), Some("10.0.0.0/30"));
+        assert_eq!(cidr("0.0.0.0/0").as_deref(), Some("0.0.0.0/0"));
+        assert_eq!(cidr("fd00::1/64").as_deref(), Some("fd00::/64"));
+        assert_eq!(cidr("::/0").as_deref(), Some("::/0"));
+        for bad in [
+            "invalid",
+            "10.0.0.4/33",
+            "fd00::/129",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "/8",
+        ] {
+            assert_eq!(Cidr::parse(bad), None, "{bad}");
+        }
+        let all_v4 = Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(all_v4.contains("192.0.2.1".parse().unwrap()));
+        assert!(!all_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn exempt_peers_are_logged_without_using_throttle_buckets() {
+        let t = Throttle::with_exempt_peers(10, " 172.24.0.1, 10.0.0.0/30, fd00::/64, , ")
+            .expect("valid exempt peers");
+        let now = Instant::now();
+        for peer in ["172.24.0.1", "10.0.0.3", "fd00::1"] {
+            let peer = peer.parse().unwrap();
+            for _ in 0..LIMIT {
+                t.refused(peer, Refusal::Missing, now);
+            }
+            assert_eq!(t.blocked(peer, now), None);
+        }
+        assert!(t.is_empty());
+        assert_eq!(t.refused_count(Refusal::Missing), u64::from(3 * LIMIT));
+
+        for peer in ["172.24.0.2", "10.0.0.4", "fd00:0:0:1::1"] {
+            let peer = peer.parse().unwrap();
+            for _ in 0..LIMIT {
+                t.refused(peer, Refusal::Missing, now);
+            }
+            assert_eq!(t.blocked(peer, now), Some(BLOCK.as_secs()));
+        }
+    }
+
+    #[test]
     fn twenty_refusals_in_the_window_block_for_five_minutes() {
-        let t = Throttle::new(10);
+        let t = Throttle::with_exempt_peers(10, "").expect("empty exempt list is valid");
         let start = Instant::now();
         for i in 0..LIMIT - 1 {
             t.refused(

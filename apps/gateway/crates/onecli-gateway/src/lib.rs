@@ -313,10 +313,6 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     );
     info!("telemetry initialized");
 
-    // No port here: it would report the *requested* value, which is `0` when the
-    // OS is asked to choose. The listening line logs the address actually bound.
-    info!("gateway ready");
-
     // Serve until a shutdown signal stops the listener.
     // SQL parsing for the database front door runs on its own threads, in
     // bounded memory; starting them can only fail on thread exhaustion.
@@ -390,7 +386,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
             flush_signal,
         },
         parse_pool,
-    )
+    )?
     .with_proxy_protocol(proxy_protocol);
     let server = match forwarded_port {
         Some(port) => server.with_forwarded_port(port),
@@ -412,6 +408,8 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         None => server,
     };
     let entrypoints: Vec<Box<dyn Entrypoint>> = vec![Box::new(server)];
+    // The listener logs the address actually bound, including any OS-assigned port.
+    info!("gateway ready");
     let result = server::entrypoint::run_all(entrypoints).await;
 
     // The drain, in the one order that does not lose data: connections first

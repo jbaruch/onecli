@@ -179,7 +179,7 @@ impl GatewayServer {
         external_source_service: Arc<external_source::ExternalSourceService>,
         stores: Stores,
         parse_pool: dbproxy::parse_pool::ParsePool,
-    ) -> Self {
+    ) -> Result<Self> {
         let Stores {
             cache,
             approvals: approval_store,
@@ -192,6 +192,7 @@ impl GatewayServer {
         // GATEWAY_ALLOW_PRIVATE_DESTINATIONS is reported at boot rather than
         // on the first proxied request.
         let _ = proxy::egress::policy();
+        proxy::throttle::initialize()?;
 
         if global_skip {
             warn!("GATEWAY_DANGER_ACCEPT_INVALID_CERTS is enabled: TLS verification disabled for ALL upstream hosts");
@@ -227,7 +228,7 @@ impl GatewayServer {
             public: None,
         };
 
-        Self {
+        Ok(Self {
             state,
             port,
             postgres,
@@ -236,7 +237,7 @@ impl GatewayServer {
             forwarded_port: None,
             tls_ended_port: None,
             internal_port: None,
-        }
+        })
     }
 
     /// Read a PROXY protocol v2 header in front of every connection
@@ -1338,10 +1339,10 @@ where
                         return Ok(proxy::response::not_on_internal_port());
                     }
                     if proxied {
-                        if let Some(secs) = proxy::throttle::THROTTLE
+                        if let Some(secs) = proxy::throttle::throttle()
                             .blocked(peer_addr.ip(), std::time::Instant::now())
                         {
-                            proxy::throttle::THROTTLE.refused(
+                            proxy::throttle::throttle().refused(
                                 peer_addr.ip(),
                                 proxy::throttle::Refusal::Throttled,
                                 std::time::Instant::now(),
@@ -1429,7 +1430,7 @@ async fn handle_connect(
             host = %host,
             "CONNECT rejected: no session token"
         );
-        proxy::throttle::THROTTLE.refused(
+        proxy::throttle::throttle().refused(
             peer_addr.ip(),
             proxy::throttle::Refusal::Missing,
             std::time::Instant::now(),
@@ -1459,7 +1460,7 @@ async fn handle_connect(
             | ConnectError::PausedSession),
         ) => {
             warn!(peer = %peer_addr, host = %host, "CONNECT rejected: invalid session token");
-            proxy::throttle::THROTTLE.refused(
+            proxy::throttle::throttle().refused(
                 peer_addr.ip(),
                 proxy::throttle::Refusal::of_refused(&session_token, &refused),
                 std::time::Instant::now(),
@@ -1686,7 +1687,7 @@ async fn handle_http_proxy(
             host = %authority,
             "HTTP proxy rejected: no session token"
         );
-        proxy::throttle::THROTTLE.refused(
+        proxy::throttle::throttle().refused(
             peer_addr.ip(),
             proxy::throttle::Refusal::Missing,
             std::time::Instant::now(),
@@ -1790,7 +1791,7 @@ async fn serve_proxied(
             | ConnectError::PausedSession),
         ) => {
             warn!(peer = %peer_addr, host = %authority, "HTTP proxy rejected: invalid session token");
-            proxy::throttle::THROTTLE.refused(
+            proxy::throttle::throttle().refused(
                 peer_addr.ip(),
                 proxy::throttle::Refusal::of_refused(&session_token, &refused),
                 std::time::Instant::now(),
@@ -2164,8 +2165,12 @@ async fn handle_address_form(
     // the forwarded port.
     let encrypted = hop == Hop::Tls || listener.client_hop_encrypted(req.headers());
     let now = std::time::Instant::now();
-    if let Some(secs) = proxy::throttle::THROTTLE.blocked(peer_addr.ip(), now) {
-        proxy::throttle::THROTTLE.refused(peer_addr.ip(), proxy::throttle::Refusal::Throttled, now);
+    if let Some(secs) = proxy::throttle::throttle().blocked(peer_addr.ip(), now) {
+        proxy::throttle::throttle().refused(
+            peer_addr.ip(),
+            proxy::throttle::Refusal::Throttled,
+            now,
+        );
         return Ok(proxy::response::throttled(secs));
     }
 
@@ -2213,7 +2218,7 @@ async fn handle_address_form(
     };
     if let Some(kind) = refusal {
         warn!(peer = %peer_addr, host = %upstream.authority, "address form rejected: no session token");
-        proxy::throttle::THROTTLE.refused(peer_addr.ip(), kind, now);
+        proxy::throttle::throttle().refused(peer_addr.ip(), kind, now);
         return Ok(proxy::response::bearer_required());
     }
     let session_token = token.unwrap_or_default();
