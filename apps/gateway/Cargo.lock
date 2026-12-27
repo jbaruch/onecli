@@ -2640,6 +2640,7 @@ dependencies = [
  "percent-encoding",
  "proxy",
  "reqwest",
+ "secret",
  "server",
  "shutdown",
  "telemetry",

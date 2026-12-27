@@ -294,7 +294,42 @@ services:
     networks:
       - onecli
 
+  # Opt in with --profile telegram. The launcher replaces itself before
+  # the Bot API starts listening on the project network.
+  telegram-bot-api:
+    profiles: ["telegram"]
+    build:
+      context: ..
+      dockerfile: docker/gateway.Dockerfile
+      target: telegram
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-onecli}:${POSTGRES_PASSWORD:-onecli}@postgres:5432/${POSTGRES_DB:-onecli}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?put SECRET_ENCRYPTION_KEY in the .env beside this file (head -c 32 /dev/urandom | base64), or install via https://onecli.sh/install}
+      SECRET_ENCRYPTION_KEYS_OLD: ${SECRET_ENCRYPTION_KEYS_OLD:-}
+    volumes:
+      - telegram-data:/var/lib/telegram
+    networks:
+      - onecli
+    healthcheck:
+      # Probe the local socket without sending a bot token or calling Telegram.
+      test: ["CMD-SHELL", "test -w /var/lib/telegram/downloads && nc -z -w 2 127.0.0.1 8081"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
 volumes:
+  telegram-data:
   pgdata:
   app-data:
 
