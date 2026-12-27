@@ -43,3 +43,4 @@ proxy = { path = "../proxy", features = ["test-support"] }
 # For a pool that never connects: `ExternalSourceService::new` takes one,
 # and the test of who may ask a password manager builds the service.
 sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
