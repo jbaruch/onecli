@@ -544,7 +544,7 @@ static FATHOM_REFRESH: RefreshConfig = RefreshConfig {
 /// Refresh config for X (Twitter) OAuth API (uses Basic auth for client credentials).
 static X_REFRESH: RefreshConfig = RefreshConfig {
     endpoint: TokenEndpoint::Fixed {
-        url: "https://api.x.com/2/oauth2/token",
+        url: X_TOKEN_URL,
         alternates: &[],
     },
     requested_lifetimes: None,
@@ -3549,6 +3549,26 @@ enum TokenClient {
     /// The connection's own credential (a service-account key, a
     /// client-credentials pair). A refused client IS the dead credential.
     Connection,
+    /// X's OAuth app on a refresh grant. Like [`TokenClient::App`], but X
+    /// answers a spent or revoked refresh token with `invalid_request`
+    /// ("Value passed for the token was invalid.") instead of `invalid_grant`.
+    XApp,
+}
+
+/// The token endpoint of X's OAuth app, which gets [`TokenClient::XApp`].
+const X_TOKEN_URL: &str = "https://api.x.com/2/oauth2/token";
+
+/// Safe warning detail for a retryable token endpoint response.
+#[derive(Debug)]
+pub struct TokenEndpointRefusal {
+    status: reqwest::StatusCode,
+    code: &'static str,
+}
+
+impl std::fmt::Display for TokenEndpointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.status, self.code)
+    }
 }
 
 /// A token endpoint's refusal (RFC 6749 section 5.2) as an error: a
@@ -3565,11 +3585,16 @@ fn token_endpoint_error(
         .get("error_description")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let detail = format!("{what} ({status}): {}", error.unwrap_or("no error code"));
     if token_refusal_is_permanent(client, status, error, description) {
+        let detail = format!("{what} ({status}): {}", error.unwrap_or("no error code"));
         anyhow::Error::new(CredentialRevoked { detail })
     } else {
-        anyhow::anyhow!("{detail}")
+        let code = RFC6749_TOKEN_ERRORS
+            .iter()
+            .copied()
+            .find(|known| Some(*known) == error)
+            .unwrap_or("unrecognized response");
+        anyhow::Error::msg(TokenEndpointRefusal { status, code })
     }
 }
 
@@ -3589,6 +3614,11 @@ fn token_endpoint_error(
 ///   only when the client is the connection's own credential
 ///   ([`TokenClient::Connection`]).
 ///
+/// - `invalid_request` from X's refresh grant ([`TokenClient::XApp`]): X's
+///   HTTP 400 naming the token as invalid means the stored grant was refused.
+///   Anywhere else `invalid_request` stays transient: it usually means the
+///   request, not the credential, was malformed.
+///
 /// `access_denied` and `unauthorized_client` are deliberately transient: at
 /// a client-credentials or service-account endpoint they mean an IP access
 /// list or a domain-wide delegation setting refused the request, which an
@@ -3603,6 +3633,13 @@ fn token_refusal_is_permanent(
     match error {
         Some("invalid_grant") => !description.contains("reasonable timeframe"),
         Some("bad_refresh_token") => true,
+        Some("invalid_request") => {
+            client == TokenClient::XApp
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && description
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("Value passed for the token was invalid")
+        }
         Some("invalid_client" | "deleted_client" | "disabled_client") => own_client,
         Some(code) if RFC6749_TOKEN_ERRORS.contains(&code) => false,
         _ => own_client && status == reqwest::StatusCode::UNAUTHORIZED,
@@ -3721,15 +3758,10 @@ pub async fn refresh_access_token(
             connection_client("client_secret")?,
         )
     } else {
-        let resolve = |byoc: Option<&str>, env| {
-            byoc.map(str::to_owned).map_or_else(
-                || std::env::var(env).map_err(|_| anyhow::anyhow!("{env} env var not set")),
-                Ok,
-            )
-        };
+        let env = |name: &str| std::env::var(name).ok();
         (
-            resolve(byoc_client_id, config.client_id_env)?,
-            resolve(byoc_client_secret, config.client_secret_env)?,
+            oauth_client_value(byoc_client_id, config.client_id_env, env)?,
+            oauth_client_value(byoc_client_secret, config.client_secret_env, env)?,
         )
     };
 
@@ -3881,7 +3913,14 @@ pub async fn refresh_access_token(
     let access_token = body
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| token_endpoint_error("token refresh", TokenClient::App, status, &body))?
+        .ok_or_else(|| {
+            let client = if token_url == X_TOKEN_URL {
+                TokenClient::XApp
+            } else {
+                TokenClient::App
+            };
+            token_endpoint_error("token refresh", client, status, &body)
+        })?
         .to_string();
 
     let new_refresh_token = body
@@ -3901,6 +3940,20 @@ pub async fn refresh_access_token(
         .as_secs() as i64;
 
     Ok((access_token, now + expires_in, new_refresh_token))
+}
+
+/// One OAuth client value for a refresh: the workspace's own (BYOC) value
+/// when it has one, else the platform's from the `env` setting read through
+/// `lookup`. A missing value names the setting, never a credential.
+fn oauth_client_value(
+    byoc: Option<&str>,
+    env: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    match byoc {
+        Some(value) => Ok(value.to_owned()),
+        None => lookup(env).ok_or_else(|| anyhow::anyhow!("{env} env var not set")),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -8235,6 +8288,46 @@ Some("https://test.salesforce.com/services/oauth2/token")
         e.is::<CredentialRevoked>()
     }
 
+    /// The gateway logs a failed refresh's outermost message at WARN, so a
+    /// missing OAuth client setting must name the setting, and a workspace's
+    /// own value must win without consulting the setting at all.
+    #[test]
+    fn oauth_client_value_names_a_missing_setting() {
+        let failure = oauth_client_value(None, "X_CLIENT_ID", |_| None).unwrap_err();
+        assert_eq!(failure.to_string(), "X_CLIENT_ID env var not set");
+
+        let platform = |name: &str| match name {
+            "X_CLIENT_ID" => Some("platform-id".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            oauth_client_value(None, "X_CLIENT_ID", platform).unwrap(),
+            "platform-id"
+        );
+        let unused = |_: &str| -> Option<String> { panic!("BYOC value must win") };
+        assert_eq!(
+            oauth_client_value(Some("workspace-id"), "X_CLIENT_ID", unused).unwrap(),
+            "workspace-id"
+        );
+    }
+
+    #[test]
+    fn retryable_refusal_warning_only_includes_recognized_codes() {
+        for (error, label) in [
+            ("invalid_scope", "invalid_scope"),
+            ("arbitrary provider text", "unrecognized response"),
+        ] {
+            let failure = token_endpoint_error(
+                "refresh",
+                TokenClient::XApp,
+                reqwest::StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": error, "error_description": "private detail" }),
+            );
+            let refusal = failure.downcast_ref::<TokenEndpointRefusal>().unwrap();
+            assert_eq!(refusal.to_string(), format!("400 Bad Request ({label})"));
+        }
+    }
+
     /// Token endpoint answers, as Google's service-account endpoint, MongoDB
     /// Atlas and RFC 6749 document them: only a dead credential is a
     /// reconnect. The clock, a rate limit, an admin setting or an outage
@@ -8249,6 +8342,31 @@ Some("https://test.salesforce.com/services/oauth2/token")
         let conn = TokenClient::Connection;
         let app = TokenClient::App;
         let bad_request = StatusCode::BAD_REQUEST;
+
+        // X's refresh grant says `invalid_request` for a dead refresh token;
+        // no other client treats it as more than a malformed request.
+        let x_dead = json!({
+            "error": "invalid_request",
+            "error_description": "Value passed for the token was invalid."
+        });
+        assert!(permanent(TokenClient::XApp, bad_request, x_dead.clone()));
+        assert!(!permanent(app, bad_request, x_dead.clone()));
+        assert!(!permanent(
+            TokenClient::XApp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            x_dead.clone()
+        ));
+        assert!(!permanent(conn, bad_request, x_dead));
+        assert!(!permanent(
+            TokenClient::XApp,
+            bad_request,
+            json!({ "error": "invalid_request", "error_description": "Missing grant_type" })
+        ));
+        assert!(!permanent(
+            TokenClient::XApp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "temporarily_unavailable" })
+        ));
 
         // A deleted, disabled or expired key (Google: "Invalid JWT
         // Signature."), a revoked refresh token.

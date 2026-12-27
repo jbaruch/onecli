@@ -284,7 +284,18 @@ pub(crate) async fn refresh_oauth_token(
                 return RefreshOutcome::PersistenceFailed;
             }
             Err(e) => {
-                debug!(provider = %provider, error = ?e, "token refresh failed");
+                // The outermost message is gateway-authored: a timeout or
+                // unreachable endpoint, a missing client setting, or a
+                // `TokenEndpointRefusal` (status and a code from a fixed
+                // list). It never carries a token or provider-supplied text,
+                // so it is safe at WARN, where production logs are kept.
+                warn!(
+                    connection_id,
+                    provider,
+                    error = %e,
+                    "token refresh failed"
+                );
+                debug!(error = ?e, "token refresh failure detail");
                 return RefreshOutcome::Unavailable;
             }
         };
