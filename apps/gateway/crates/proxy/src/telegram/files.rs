@@ -1,6 +1,6 @@
 //! One process owns the mount's claims. Paths returned by TDLib are untrusted.
 //! All operations below the trusted mount are relative to open directories.
-use super::{Reply, Status, ROOT};
+use super::{validate_reply, Reply, Status, ROOT};
 use context::{BodyError, BodyStream};
 use http_body_util::{Either, Full, StreamBody};
 use hyper::{
@@ -8,6 +8,7 @@ use hyper::{
     Method, Response,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs::File,
@@ -35,8 +36,14 @@ pub(super) struct Store {
     claims: Mutex<HashMap<String, Claim>>,
 }
 
+pub(super) enum Reservation<'a> {
+    Stage(tokio::sync::MutexGuard<'a, ()>),
+    Replay(Value),
+}
+
 struct Claim {
     vault: String,
+    reply: Value,
     id: String,
     inode: u64,
     len: u64,
@@ -142,11 +149,23 @@ impl Store {
         })
     }
 
-    pub(super) fn reserve(&self, id: &str) -> Result<tokio::sync::MutexGuard<'_, ()>, Status> {
+    pub(super) fn reserve(&self, vault: &str, id: &str) -> Result<Reservation<'_>, Status> {
         let permit = self.staging.try_lock().map_err(|_| Status::CONFLICT)?;
-        let claims = self.claims.lock().unwrap();
-        if claims.values().any(|c| c.id == id) {
-            return Err(Status::CONFLICT);
+        let mut claims = self.claims.lock().unwrap();
+        if let Some((handle, claim)) = claims.iter().find(|(_, claim)| claim.id == id) {
+            let mut state = claim.state.try_lock().map_err(|_| Status::CONFLICT)?;
+            if state.last.elapsed() < IDLE {
+                if claim.vault != vault {
+                    return Err(Status::CONFLICT);
+                }
+                state.last = Instant::now();
+                return Ok(Reservation::Replay(claim.reply.clone()));
+            }
+            // The periodic sweep may not yet have removed this expired claim.
+            remove(&self.private, handle)?;
+            drop(state);
+            let handle = handle.clone();
+            claims.remove(&handle);
         }
         let stat = fs::fstatvfs(&self.root).map_err(|_| Status::INSUFFICIENT_STORAGE)?;
         if claims.len() >= 4096
@@ -155,7 +174,7 @@ impl Store {
         {
             return Err(Status::INSUFFICIENT_STORAGE);
         }
-        Ok(permit)
+        Ok(Reservation::Stage(permit))
     }
 
     pub(super) fn claim(
@@ -163,9 +182,15 @@ impl Store {
         vault: &str,
         id: String,
         token: &str,
-        path: &str,
-    ) -> Result<(String, u64), Status> {
+        mut reply: Value,
+    ) -> Result<Value, Status> {
+        let path = reply["result"]
+            .get_mut("file_path")
+            .ok_or(Status::BAD_GATEWAY)?
+            .take();
         let rel = path
+            .as_str()
+            .ok_or(Status::BAD_GATEWAY)?
             .strip_prefix(ROOT)
             .and_then(|p| p.strip_prefix('/'))
             .ok_or(Status::FORBIDDEN)?;
@@ -179,6 +204,9 @@ impl Store {
         let dir = beneath(&self.root, Path::new(parent), OFlags::DIRECTORY)?;
         let (_original, inode, len) = regular(&dir, Path::new(name))?;
         let handle = Uuid::new_v4().simple().to_string();
+        reply["result"]["file_path"] = json!(format!("onecli/{handle}"));
+        reply["result"]["file_size"] = json!(len);
+        validate_reply(&reply, token)?;
         fs::renameat_with(&dir, name, &self.private, &handle, RenameFlags::NOREPLACE)
             .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
         let claimed = regular(&self.private, Path::new(&handle));
@@ -196,9 +224,10 @@ impl Store {
             deleted: false,
         }));
         self.claims.lock().unwrap().insert(
-            handle.clone(),
+            handle,
             Claim {
                 vault: vault.into(),
+                reply: reply.clone(),
                 id,
                 inode,
                 len,
@@ -206,7 +235,7 @@ impl Store {
                 reader: Weak::new(),
             },
         );
-        Ok((handle, len))
+        Ok(reply)
     }
 
     pub(super) fn expire(&self) {
@@ -261,6 +290,7 @@ impl Store {
                 state.deleted = true;
                 state.last = Instant::now();
                 claim.id.clear();
+                claim.reply = Value::Null;
             }
             let mut reply = Response::new(Either::Left(Full::new(Bytes::new())));
             *reply.status_mut() = Status::NO_CONTENT;
@@ -374,6 +404,15 @@ mod tests {
             )
             .route(
                 "/bot42:fixture/sendMessage",
+                post(|description: String| async move {
+                    (
+                        Status::BAD_REQUEST,
+                        Json(json!({"ok":false,"description":description})),
+                    )
+                }),
+            )
+            .route(
+                "/bot42:fixture/sendPhoto",
                 post(|| async {
                     (
                         Status::TOO_MANY_REQUESTS,
@@ -402,7 +441,7 @@ mod tests {
                 .unwrap(),
         };
         let headers = hyper::HeaderMap::new();
-        let call = |tail| {
+        let call = |tail, body: &'static str| {
             local.send(
                 super::super::Target {
                     file: false,
@@ -412,27 +451,55 @@ mod tests {
                 "a",
                 Method::POST,
                 &headers,
-                "{}".into(),
+                body.into(),
                 || (),
             )
         };
-        let poll = call("getUpdates").await.unwrap();
+        let poll = call("getUpdates", "{}").await.unwrap();
         assert_eq!(poll.status(), 200);
         let data = poll.into_body().collect().await.unwrap().to_bytes();
         let batch: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(batch["result"][0]["message"]["text"], ROOT);
-        let failure = call("sendMessage").await.unwrap();
+        let mut reasons = Vec::new();
+        for upstream in [
+            "Bad Request: can't parse entities: Unsupported start tag 42:fixture",
+            "Bad Request: message to be replied not found",
+            "Bad Request: unexpected diagnostic containing 42:fixture",
+        ] {
+            let reply = call("sendMessage", upstream).await.unwrap();
+            assert_eq!(reply.status(), 400);
+            let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["error_code"], 400);
+            reasons.push(body["description"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            reasons,
+            [
+                "Bad Request: can't parse entities",
+                "Bad Request: message to be replied not found",
+                "Telegram rejected request",
+            ]
+        );
+        let failure = call("sendPhoto", "{}").await.unwrap();
         assert_eq!(failure.status(), 429);
         let data = failure.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert!(!body.to_string().contains(TOKEN));
         assert_eq!(body["parameters"]["retry_after"], 5);
-        assert!(matches!(call("getChat").await, Err(Status::BAD_GATEWAY)));
-        assert!(matches!(call("getMe").await, Err(Status::BAD_GATEWAY)));
+        assert!(matches!(
+            call("getChat", "{}").await,
+            Err(Status::BAD_GATEWAY)
+        ));
+        assert!(matches!(
+            call("getMe", "{}").await,
+            Err(Status::BAD_GATEWAY)
+        ));
         task.abort();
         let _ = task.await;
         assert!(matches!(
-            call("getUpdates").await,
+            call("getUpdates", "{}").await,
             Err(Status::SERVICE_UNAVAILABLE)
         ));
     }
@@ -453,31 +520,37 @@ mod tests {
             "/bot42:fixture/getFile",
             post(|Json(body): Json<serde_json::Value>| async move {
                 assert_eq!(body, json!({"file_id":"movie"}));
-                Json(json!({"ok":true,"result":{"file_id":"movie","file_path":PATH}}))
+                Json(json!({"ok":true,"result":{"file_id":"canonical-movie","file_unique_id":"unique","file_path":PATH}}))
             }),
         );
         let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let local = super::super::Local {
             id: "42".into(),
             files,
-            client: reqwest::Client::builder().proxy(proxy).build().unwrap(),
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .proxy(proxy)
+                .build()
+                .unwrap(),
         };
-        let reply = local
-            .send(
+        let headers = hyper::HeaderMap::new();
+        let get_file = |vault| {
+            local.send(
                 super::super::Target {
                     file: false,
                     token: TOKEN,
                     tail: "getFile",
                 },
-                "a",
+                vault,
                 Method::POST,
-                &hyper::HeaderMap::new(),
+                &headers,
                 r#"{"file_id":"movie"}"#.into(),
                 || (),
             )
-            .await
-            .unwrap();
+        };
+        let reply = get_file("a").await.unwrap();
         task.abort();
+        let _ = task.await;
         let data = reply.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert!(!body.to_string().contains(TOKEN));
@@ -486,7 +559,7 @@ mod tests {
         assert_eq!(body["result"]["file_size"], bytes.len());
         assert!(!fixture.movie().exists());
         let store = &local.files;
-        assert!(matches!(store.reserve("movie"), Err(Status::CONFLICT)));
+        assert!(matches!(get_file("b").await, Err(Status::CONFLICT)));
         let get = || store.access("a", &Method::GET, path);
         let ack = || store.access("a", &Method::DELETE, path);
         assert!(matches!(
@@ -508,21 +581,49 @@ mod tests {
         );
         assert!(matches!(get(), Err(Status::CONFLICT)));
         assert!(matches!(ack(), Err(Status::CONFLICT)));
+        assert!(matches!(get_file("a").await, Err(Status::CONFLICT)));
         store.expire();
         drop(partial);
         assert!(matches!(ack(), Err(Status::CONFLICT)));
+        // A restarted client has the journaled file ID, but has lost its handle.
+        let replay = get_file("a").await.unwrap();
+        let data = replay.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+            body
+        );
         let retry = get().unwrap();
         assert_eq!(retry.headers()["content-length"], bytes.len().to_string());
         assert_eq!(retry.into_body().collect().await.unwrap().to_bytes(), bytes);
+        // Restart can also occur after the copy and before DELETE.
+        let replay = get_file("a").await.unwrap();
+        let data = replay.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+            body
+        );
         // A fresh download at the original path must survive the ack.
         disk::write(fixture.movie(), b"next").unwrap();
         for _ in 0..2 {
             assert_eq!(ack().unwrap().status(), Status::NO_CONTENT)
         }
         assert!(matches!(get(), Err(Status::NOT_FOUND)));
-        assert!(store.reserve("movie").is_ok());
+        assert!(matches!(
+            get_file("a").await,
+            Err(Status::SERVICE_UNAVAILABLE)
+        ));
         assert_eq!(disk::read(fixture.movie()).unwrap(), b"next");
         assert_eq!(disk::read_dir(fixture.0.join(PRIVATE)).unwrap().count(), 0);
+    }
+
+    fn claim_file(store: &Store, id: &str, path: &str) -> Result<String, Status> {
+        let reply = store.claim("a", id.into(), TOKEN, json!({"result":{"file_path":path}}))?;
+        Ok(reply["result"]["file_path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("onecli/")
+            .unwrap()
+            .into())
     }
 
     #[tokio::test]
@@ -530,7 +631,7 @@ mod tests {
         let fixture = Fixture::new();
         let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
         disk::write(fixture.movie(), b"original").unwrap();
-        let (key, _) = store.claim("a", "movie".into(), TOKEN, PATH).unwrap();
+        let key = claim_file(&store, "movie", PATH).unwrap();
         let path = format!("onecli/{key}");
         let reader = store.access("a", &Method::GET, &path).unwrap();
         disk::write(fixture.0.join(PRIVATE).join(key), b"short").unwrap();
@@ -545,7 +646,7 @@ mod tests {
     fn reject_unsafe_files_and_discard_oversize() {
         let fixture = Fixture::new();
         let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
-        let claim = |p: &str| store.claim("a", "movie".into(), TOKEN, p);
+        let claim = |p: &str| claim_file(&store, "movie", p);
         let movie = fixture.movie();
         let other = fixture.0.join("other");
         disk::write(&other, b"x").unwrap();
@@ -578,7 +679,7 @@ mod tests {
         let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
         let open = |id: &str| {
             disk::write(fixture.movie(), vec![1u8; 128 * 1024]).unwrap();
-            let (key, _) = store.claim("a", id.into(), TOKEN, PATH).unwrap();
+            let key = claim_file(&store, id, PATH).unwrap();
             let reader = store
                 .access("a", &Method::GET, &format!("onecli/{key}"))
                 .unwrap();
@@ -602,7 +703,7 @@ mod tests {
         let fixture = Fixture::new();
         let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
         disk::write(fixture.movie(), b"x").unwrap();
-        let (key, _) = store.claim("a", "movie".into(), TOKEN, PATH).unwrap();
+        let key = claim_file(&store, "movie", PATH).unwrap();
         let path = format!("onecli/{key}");
         let reader = store.access("a", &Method::GET, &path).unwrap();
         assert!(Store::open(File::open(&fixture.0).unwrap()).is_err());

@@ -222,7 +222,10 @@ impl Local {
         };
         #[cfg(target_os = "linux")]
         let _stage = if let Some(id) = &id {
-            Some(self.files.reserve(id)?)
+            match self.files.reserve(vault, id)? {
+                files::Reservation::Stage(permit) => Some(permit),
+                files::Reservation::Replay(value) => return Ok(response::json(Status::OK, value)),
+            }
         } else {
             None
         };
@@ -238,24 +241,45 @@ impl Local {
         if !status.is_success() && !status.is_client_error() {
             return Err(Status::SERVICE_UNAVAILABLE);
         }
+        // Successful getFile envelopes are retained for replay for the life of a claim.
+        let max_json = if download && status.is_success() {
+            16 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|_| Status::SERVICE_UNAVAILABLE)?
         {
-            if bytes.len() + chunk.len() > 16 * 1024 * 1024 {
+            if bytes.len() + chunk.len() > max_json {
                 return Err(Status::BAD_GATEWAY);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| Status::BAD_GATEWAY)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| Status::BAD_GATEWAY)?;
         if !status.is_success() {
             if download && value["description"] == "Bad Request: file is too big" {
                 return Err(Status::PAYLOAD_TOO_LARGE);
             }
-            // Preserve Telegram retry and migration hints, never upstream diagnostics.
-            let mut safe = json!({"ok":false,"error_code":status.as_u16(),"description":"Telegram rejected request"});
+            // Telegram may quote message text in diagnostics. Return only fixed reasons.
+            let reason = value["description"].as_str().unwrap_or_default();
+            let reason = reason.strip_prefix("Bad Request: ").unwrap_or(reason);
+            let kind = reason.split_once(':').map_or(reason, |(kind, _)| kind);
+            let description = match status {
+                Status::BAD_REQUEST if kind.eq_ignore_ascii_case("can't parse entities") => {
+                    "Bad Request: can't parse entities"
+                }
+                Status::BAD_REQUEST
+                    if reason.eq_ignore_ascii_case("message to be replied not found") =>
+                {
+                    "Bad Request: message to be replied not found"
+                }
+                _ => "Telegram rejected request",
+            };
+            let mut safe =
+                json!({"ok":false,"error_code":status.as_u16(),"description":description});
             for key in ["retry_after", "migrate_to_chat_id"] {
                 if let Some(n) = value["parameters"][key].as_i64() {
                     safe["parameters"][key] = json!(n)
@@ -268,22 +292,23 @@ impl Local {
         }
         #[cfg(target_os = "linux")]
         if let Some(id) = id {
-            let path = value["result"]["file_path"]
-                .as_str()
-                .ok_or(Status::BAD_GATEWAY)?;
-            let (handle, len) = self.files.claim(vault, id, token, path)?;
-            value["result"]["file_path"] = json!(format!("onecli/{handle}"));
-            value["result"]["file_size"] = json!(len);
+            let reply = self.files.claim(vault, id, token, value)?;
+            return Ok(response::json(status, reply));
         }
-        let encoded = value.to_string();
-        if encoded.contains(token)
-            || encoded.contains(&token.replace(':', "~"))
-            || has_local_file_path(&value)
-        {
-            return Err(Status::BAD_GATEWAY);
-        }
+        validate_reply(&value, token)?;
         Ok(response::json(status, value))
     }
+}
+
+fn validate_reply(value: &Value, token: &str) -> Result<(), Status> {
+    let encoded = value.to_string();
+    if encoded.contains(token)
+        || encoded.contains(&token.replace(':', "~"))
+        || has_local_file_path(value)
+    {
+        return Err(Status::BAD_GATEWAY);
+    }
+    Ok(())
 }
 
 fn has_local_file_path(value: &Value) -> bool {

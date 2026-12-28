@@ -43,9 +43,11 @@ It needs Linux openat2 and one gateway process per mount.
 ## Client contract
 
 1. Call `getFile` with a JSON, form or query `file_id`. A successful response
-   has the actual length and `file_path` set to `onecli/<handle>`. A busy
-   staging slot or outstanding claim for the same ID returns 409. Oversize
-   files return 413 and insufficient space returns 507.
+   has the actual length and `file_path` set to `onecli/<handle>`. After a
+   client restart, repeat `getFile` with the same ID and vault to recover
+   the unacknowledged handle and read the staged bytes from the start. A busy
+   staging slot, an active reader of that claim, or a claim owned by another
+   vault returns 409. Oversize files return 413 and insufficient space returns 507.
 2. GET `/file/bot<ID>:onecli-managed/onecli/<handle>` on the same authenticated
    route. Verify the exact Content-Length and save the bytes. A second reader
    of that handle gets 409. If the transfer breaks, discard the partial copy
@@ -94,10 +96,12 @@ test stack and its volumes after the transfer.
 
 ## Image maintenance
 
-Each week, and on relevant security advisories, the image maintainer compares
-the pinned Alpine digest with `docker buildx imagetools inspect alpine:3.24`
-and checks new tdlib/telegram-bot-api releases. The builder and runtime
-share the same base pin.
+The weekly Docker rule in `.github/dependabot.yml` targets `base/mini-v3.4.0`
+to renew the Alpine base shared by the Telegram builder and runtime. To activate
+it on the fork, include the rule on the default branch and enable Dependabot
+version updates. Until then, compare the pin with
+`docker buildx imagetools inspect alpine:3.24` at each weekly rebuild.
+Check new tdlib/telegram-bot-api releases weekly and on relevant advisories.
 Renew the Bot API commit in a focused change, inspect its TDLib submodule and
 reapply the patch. Rebuild with `--pull --no-cache` weekly so Alpine package
 fixes reach the image even when the source revision stays the same.
