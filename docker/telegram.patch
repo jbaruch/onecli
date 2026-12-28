@@ -1,6 +1,15 @@
 --- a/telegram-bot-api/Client.cpp
 +++ b/telegram-bot-api/Client.cpp
-@@ -9914,7 +9914,7 @@
+@@ -33,6 +33,8 @@
+ #include "td/utils/Time.h"
+ #include "td/utils/utf8.h"
+
++#include <sys/statvfs.h>
++
+ #include <cstdlib>
+ #include <utility>
+
+@@ -9914,10 +9916,11 @@ void Client::on_update_file(object_ptr<td_api::file> file) {
    if (!is_file_being_downloaded(file_id)) {
      return;
    }
@@ -9,7 +18,11 @@
      if (file->local_->is_downloading_active_) {
        send_request(make_object<td_api::cancelDownloadFile>(file_id, false),
                     td::make_unique<TdOnCancelDownloadFileCallback>());
-@@ -11342,9 +11342,9 @@
++      return;  // Keep the slot until TDLib reports the download inactive.
+     }
+     return on_file_download(file_id, td::Status::Error(400, "Bad Request: file is too big"));
+   }
+@@ -11342,9 +11345,9 @@ td_api::object_ptr<td_api::InputFile> Client::get_input_file(const Query *query,
                                                               td::Slice file_id, bool force_file) const {
    if (!file_id.empty()) {
      if (parameters_->local_mode_) {
@@ -22,7 +35,7 @@
        }
      }
      td::Slice attach_protocol{"attach://"};
-@@ -17816,8 +17816,7 @@
+@@ -17816,12 +17819,20 @@ td::Status Client::process_get_file_query(PromisedQueryPtr &query) {
  }
 
  void Client::do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query) {
@@ -32,6 +45,19 @@
      return fail_query(400, "Bad Request: file is too big", std::move(query));
    }
 
+   auto file_id = file->id_;
++  // The HTTP peer can disconnect before TDLib finishes the previous query.
++  if (!file_download_listeners_.empty()) {
++    return fail_query(409, "Conflict: another download is active", std::move(query));
++  }
++  struct statvfs space;
++  if (statvfs("/var/lib/telegram/downloads", &space) != 0 ||
++      space.f_bavail * space.f_frsize < 2000000000 || space.f_favail < 16) {
++    return fail_query(507, "Insufficient download storage", std::move(query));
++  }
+   file_download_listeners_[file_id].push_back(std::move(query));
+   send_request(make_object<td_api::downloadFile>(file_id, 1, 0, 0, false),
+                td::make_unique<TdOnDownloadFileCallback>(this, file_id));
 --- a/td/tdutils/td/utils/port/path.cpp
 +++ b/td/tdutils/td/utils/port/path.cpp
 @@ -21,6 +21,7 @@
@@ -42,7 +68,7 @@
  #include <dirent.h>
  #include <limits.h>
  #include <stdio.h>
-@@ -104,6 +105,9 @@
+@@ -104,6 +105,9 @@ Status rmrf(CSlice path) {
  #if TD_PORT_POSIX
 
  Status mkdir(CSlice dir, int32 mode) {
@@ -52,26 +78,3 @@
    int mkdir_res = [&] {
      int res;
      do {
-@@ -222,6 +226,10 @@
-   int fd = detail::skip_eintr([&] { return ::mkstemp(&file_pattern[0]); });
-   if (fd == -1) {
-     return OS_ERROR(PSLICE() << "Can't create temporary file \"" << file_pattern << '"');
-+  }
-+  if (file_pattern.find("/var/lib/telegram/downloads/") == 0 && fchmod(fd, 0640) != 0) {
-+    close(fd);
-+    return Status::Error("Cannot share download");
-   }
-   if (close(fd)) {
-     return OS_ERROR(PSLICE() << "Can't close temporary file \"" << file_pattern << '"');
---- a/td/tdutils/td/utils/port/FileFd.cpp
-+++ b/td/tdutils/td/utils/port/FileFd.cpp
-@@ -117,6 +117,9 @@
- }
-
- Result<FileFd> FileFd::open(CSlice filepath, int32 flags, int32 mode) {
-+  if (std::strncmp(filepath.c_str(), "/var/lib/telegram/downloads/", sizeof("/var/lib/telegram/downloads/") - 1) == 0) {
-+    mode = 0640;
-+  }
-   if (flags & ~(Write | Read | Truncate | Create | Append | CreateNew | Direct | WinStat)) {
-     return Status::Error(PSLICE() << "File \"" << filepath << "\" has failed to be " << PrintFlags{flags});
-   }

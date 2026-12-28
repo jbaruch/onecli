@@ -11,4 +11,5 @@ services:
         volume:
           nocopy: true
     networks:
-      - telegram-private
+      telegram-private:
+        ipv4_address: 172.30.251.3

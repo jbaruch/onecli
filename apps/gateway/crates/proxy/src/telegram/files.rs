@@ -11,14 +11,15 @@ use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
 use std::{
     collections::HashMap,
     fs::File,
+    io::Read,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -40,6 +41,7 @@ struct Claim {
     inode: u64,
     len: u64,
     state: Arc<AsyncMutex<State>>,
+    reader: Weak<Mutex<Option<Reader>>>,
 }
 struct State {
     last: Instant,
@@ -201,6 +203,7 @@ impl Store {
                 inode,
                 len,
                 state,
+                reader: Weak::new(),
             },
         );
         Ok((handle, len))
@@ -208,6 +211,16 @@ impl Store {
 
     pub(super) fn expire(&self) {
         self.claims.lock().unwrap().retain(|handle, claim| {
+            if let Some(reader) = claim.reader.upgrade() {
+                if let Ok(mut slot) = reader.try_lock() {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|r| r.state.last.elapsed() >= IDLE)
+                    {
+                        slot.take();
+                    }
+                }
+            }
             let Ok(state) = claim.state.try_lock() else {
                 return true;
             };
@@ -269,15 +282,24 @@ impl Store {
             .try_acquire_owned()
             .map_err(|_| Status::TOO_MANY_REQUESTS)?;
         state.complete = len == 0;
-        let reader = Reader {
+        state.last = Instant::now();
+        let reader = Arc::new(Mutex::new(Some(Reader {
             _permit: permit,
-            file: file.into(),
+            file,
             left: len,
             state,
-        };
+        })));
+        claim.reader = Arc::downgrade(&reader);
         let stream: BodyStream = Box::pin(futures_util::stream::try_unfold(
             reader,
-            |mut reader| async move {
+            |slot| async move {
+                // Read one bounded tmpfs chunk without holding a lock across a
+                // yield: HTTP may stop polling this body at any suspension point.
+                let mut guard = slot.lock().unwrap();
+                let reader = guard.as_mut().ok_or(BodyError::LocalFile)?;
+                if reader.state.last.elapsed() >= IDLE {
+                    return Err(BodyError::LocalFile);
+                }
                 if reader.left == 0 {
                     return Ok(None);
                 }
@@ -285,11 +307,12 @@ impl Store {
                 reader
                     .file
                     .read_exact(&mut buf)
-                    .await
                     .map_err(|_| BodyError::LocalFile)?;
                 reader.left -= buf.len() as u64;
                 reader.state.complete = reader.left == 0;
-                Ok(Some((Frame::data(Bytes::from(buf)), reader)))
+                reader.state.last = Instant::now();
+                drop(guard);
+                Ok(Some((Frame::data(Bytes::from(buf)), slot)))
             },
         ));
         Ok(Response::builder()
@@ -301,18 +324,12 @@ impl Store {
     }
 }
 
-// The stream owns the exclusive lock. Cancellation, read failure and normal
-// completion all restart the idle timer, with no task running ahead of demand.
+// The body owns the slot. The sweeper can empty it while HTTP is backpressured.
 struct Reader {
     _permit: tokio::sync::OwnedSemaphorePermit,
-    file: tokio::fs::File,
+    file: File,
     left: u64,
     state: OwnedMutexGuard<State>,
-}
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.state.last = Instant::now()
-    }
 }
 
 #[cfg(test)]
@@ -351,7 +368,9 @@ mod tests {
         let app = Router::new()
             .route(
                 "/bot42:fixture/getUpdates",
-                post(|| async { Json(json!({"ok":true,"result":[{"update_id":17}]})) }),
+                post(|| async {
+                    Json(json!({"ok":true,"result":[{"update_id":17,"message":{"text":ROOT}}]}))
+                }),
             )
             .route(
                 "/bot42:fixture/sendMessage",
@@ -360,6 +379,12 @@ mod tests {
                         Status::TOO_MANY_REQUESTS,
                         Json(json!({"ok":false,"description":PATH,"parameters":{"retry_after":5}})),
                     )
+                }),
+            )
+            .route(
+                "/bot42:fixture/getChat",
+                post(|| async {
+                    Json(json!({"ok":true,"result":[{"file_path":format!("{ROOT}/media")}]}))
                 }),
             )
             .route(
@@ -393,12 +418,16 @@ mod tests {
         };
         let poll = call("getUpdates").await.unwrap();
         assert_eq!(poll.status(), 200);
+        let data = poll.into_body().collect().await.unwrap().to_bytes();
+        let batch: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(batch["result"][0]["message"]["text"], ROOT);
         let failure = call("sendMessage").await.unwrap();
         assert_eq!(failure.status(), 429);
         let data = failure.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert!(!body.to_string().contains(TOKEN));
         assert_eq!(body["parameters"]["retry_after"], 5);
+        assert!(matches!(call("getChat").await, Err(Status::BAD_GATEWAY)));
         assert!(matches!(call("getMe").await, Err(Status::BAD_GATEWAY)));
         task.abort();
         let _ = task.await;
@@ -541,6 +570,31 @@ mod tests {
             store.access("a", &Method::GET, "onecli/../other"),
             Err(Status::BAD_REQUEST)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reader_expires_while_another_progresses() {
+        let fixture = Fixture::new();
+        let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        let open = |id: &str| {
+            disk::write(fixture.movie(), vec![1u8; 128 * 1024]).unwrap();
+            let (key, _) = store.claim("a", id.into(), TOKEN, PATH).unwrap();
+            let reader = store
+                .access("a", &Method::GET, &format!("onecli/{key}"))
+                .unwrap();
+            (fixture.0.join(PRIVATE).join(key), reader.into_body())
+        };
+        let (idle_path, mut idle) = open("idle");
+        let (moving_path, mut moving) = open("moving");
+        tokio::time::advance(IDLE / 2).await;
+        assert!(moving.frame().await.unwrap().is_ok());
+        tokio::time::advance(IDLE / 2).await;
+        store.expire();
+        assert!(!idle_path.exists());
+        assert!(moving_path.exists());
+        assert_eq!(store.readers.available_permits(), 3);
+        assert!(idle.frame().await.unwrap().is_err());
+        assert!(moving.frame().await.unwrap().is_ok());
     }
 
     #[test]

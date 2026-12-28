@@ -68,7 +68,10 @@ fn split(path: &str) -> Option<(bool, &str, &str)> {
         Some(p) => (true, p),
         None => (false, path),
     };
-    let (token, tail) = path.strip_prefix("/bot")?.split_once('/')?;
+    let path = path.strip_prefix("/bot")?;
+    let end = path.find(['/', '?']).unwrap_or(path.len());
+    let (token, rest) = path.split_at(end);
+    let tail = rest.strip_prefix('/').unwrap_or("");
     Some((file, token, tail))
 }
 
@@ -229,6 +232,9 @@ impl Local {
             .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
         record_call();
         let status = resp.status();
+        if download && status == Status::INSUFFICIENT_STORAGE {
+            return Err(status);
+        }
         if !status.is_success() && !status.is_client_error() {
             return Err(Status::SERVICE_UNAVAILABLE);
         }
@@ -272,11 +278,22 @@ impl Local {
         let encoded = value.to_string();
         if encoded.contains(token)
             || encoded.contains(&token.replace(':', "~"))
-            || encoded.contains(ROOT)
+            || has_local_file_path(&value)
         {
             return Err(Status::BAD_GATEWAY);
         }
         Ok(response::json(status, value))
+    }
+}
+
+fn has_local_file_path(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(name, value)| {
+            (name == "file_path" && value.as_str().is_some_and(|path| path.starts_with(ROOT)))
+                || has_local_file_path(value)
+        }),
+        Value::Array(items) => items.iter().any(has_local_file_path),
+        _ => false,
     }
 }
 
@@ -301,6 +318,16 @@ async fn file_id(query: &str, body: reqwest::Body) -> Result<String, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_bot_paths_are_intercepted_and_rejected() {
+        for query in ["", "?x=/getMe"] {
+            let original = format!("/bot42:onecli-managed{query}");
+            let injected = format!("/bot42:fixture{query}");
+            assert!(selected(Some("42"), &original, &injected));
+            assert!(target("42", "api.telegram.org", "https", &original, &injected).is_err());
+        }
+    }
 
     #[test]
     fn only_the_granted_bot_and_exact_origin_move() {

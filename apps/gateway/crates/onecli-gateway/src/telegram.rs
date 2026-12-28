@@ -77,6 +77,7 @@ fn configure(server: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
         "--dir=/var/lib/telegram",
         "--temp-dir=/var/lib/telegram",
         "--files-dir=/var/lib/telegram/downloads",
+        "--memory-verbosity=0",
     ]);
     server
         .env_clear()
@@ -138,12 +139,13 @@ mod tests {
         child.args([
             "-c",
             r#"
-            test "$#" = 4 || exit 4
+            test "$#" = 5 || exit 4
             test "$0" = --local || exit 5
             test "$1" = --http-ip-address=172.30.251.2 || exit 9
             test "$2" = --dir=/var/lib/telegram || exit 6
             test "$3" = --temp-dir=/var/lib/telegram || exit 8
             test "$4" = --files-dir=/var/lib/telegram/downloads || exit 7
+            test "$5" = --memory-verbosity=0 || exit 10
             test "$TELEGRAM_API_ID" = 12345678 || exit 1
             test "$TELEGRAM_API_HASH" = aabbccdd || exit 2
             test -z "${SECRET_ENCRYPTION_KEY+x}" || exit 3
