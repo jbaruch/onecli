@@ -50,8 +50,7 @@ It needs Linux openat2 and one gateway process per mount.
    route. Verify the exact Content-Length and save the bytes. A second reader
    of that handle gets 409. If the transfer breaks, discard the partial copy
    and retry the GET from the start.
-3. DELETE the same URL only after saving. An early acknowledgment returns
-   409. Success unlinks the claim and returns 204. A repeat returns 204 while
+3. DELETE the same URL only after saving. An early acknowledgment returns 409. Success unlinks the claim and returns 204. A repeat returns 204 while
    the acknowledgment is retained. Handles belong to the requesting vault
    and configured bot. Every request must still pass policy and injection.
 4. Idle claims and acknowledgments expire after 15 minutes. A sweep runs
