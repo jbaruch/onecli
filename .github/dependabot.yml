@@ -1,9 +1,12 @@
 version: 2
+# On this fork, enable Dependabot version updates in Settings > Advanced Security.
 updates:
   - package-ecosystem: docker
     directory: /docker
     target-branch: base/mini-v3.4.0
     schedule:
       interval: weekly
+    # GitHub documents limited multi-stage support. Keep the shared Telegram
+    # Alpine pin in the first FROM of gateway.Dockerfile (see #48).
     allow:
       - dependency-name: alpine
