@@ -1,6 +1,6 @@
-#!/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
 # Weekly operator check. Pass the rebuilt local Telegram runtime image.
-set -eu
 image=${1:?supply the rebuilt Telegram image name or ID}
 dockerfile=$(dirname "$0")/../docker/gateway.Dockerfile
 base=$(awk '$1 == "FROM" && $4 == "telegram-base" { print $2 }' "$dockerfile")

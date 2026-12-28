@@ -1,9 +1,5 @@
-// Run inside the disposable test stack as a gateway-equivalent UID.
-// Input is one JSON object on stdin. The token and returned path stay in process.
+// Run through the dedicated test bot's existing OneCLI session.
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
-import { resolve } from "node:path";
 import { json } from "node:stream/consumers";
 
 class CheckFailure extends Error {}
@@ -12,90 +8,96 @@ function check(condition, message) {
   if (!condition) throw new CheckFailure(message);
 }
 
-async function run() {
-  const { token, files } = await json(process.stdin);
+export async function checkTransfer({ bot_id, files }, request = fetch) {
   check(
-    /^\d+:[\w-]+$/.test(token) &&
+    typeof bot_id === "string" &&
+      /^[1-9]\d*$/.test(bot_id) &&
       Array.isArray(files) &&
       files.length === 2 &&
       files.every(
         (f) =>
-          typeof f.file_id === "string" &&
+          typeof f?.file_id === "string" &&
           f.file_id.length > 0 &&
           /^[a-f0-9]{64}$/.test(f.sha256),
       ) &&
       files[0].file_id !== files[1].file_id,
-    "Invalid test fixture",
+    "Supply a numeric bot ID and two distinct file IDs with SHA-256 digests",
   );
-  check(
-    process.getuid() !== 0 &&
-      process.getuid() !== 10001 &&
-      process.getgroups().includes(10001),
-    "Run as a distinct non-root UID with GID 10001",
-  );
-
-  // Bypass the gateway's own staging lock so a 409 exercises the server.
-  const getFile = ({ file_id }) =>
-    fetch(`http://172.30.251.2:8081/bot${token}/getFile`, {
-      method: "POST",
+  const bot = `bot${bot_id}:onecli-managed`;
+  const call = (path, options) =>
+    request(`https://api.telegram.org/${path}`, {
+      ...options,
       redirect: "error",
+      signal: AbortSignal.timeout(900_000),
+    });
+  const getFile = ({ file_id }) =>
+    call(`${bot}/getFile`, {
+      method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ file_id }),
-      signal: AbortSignal.timeout(600_000),
     });
+
+  async function verifyAndAck(reply, fixture) {
+    check(reply.status === 200, "getFile failed");
+    const { ok, result } = await reply.json();
+    check(
+      ok === true && /^onecli\/[0-9a-f]{32}$/.test(result?.file_path),
+      "Expected a gateway download handle",
+    );
+    const size = result.file_size;
+    check(
+      Number.isSafeInteger(size) && size > 20 * 1024 * 1024,
+      "Expected a file above 20 MiB",
+    );
+    const path = `file/${bot}/${result.file_path}`;
+    const body = await call(path, { method: "GET" });
+    check(
+      body.status === 200 &&
+        body.headers.get("content-length") === String(size),
+      "Unexpected download response or size",
+    );
+    let count = 0;
+    const digest = createHash("sha256");
+    for await (const chunk of body.body) {
+      count += chunk.length;
+      digest.update(chunk);
+    }
+    check(
+      count === size && digest.digest("hex") === fixture.sha256,
+      "Download size or digest mismatch",
+    );
+    const ack = await call(path, { method: "DELETE" });
+    check(ack.status === 204, "Download acknowledgment failed");
+  }
+
   const replies = await Promise.all(files.map(getFile));
-  check(
-    replies.some((r) => r.status === 200) &&
-      replies.some((r) => r.status === 409),
-    "Expected one completed getFile and one concurrent conflict",
-  );
   const busy = replies.findIndex((r) => r.status === 409);
-  const winner = 1 - busy;
-  const conflict = await replies[busy].json();
+  check(busy !== -1, "Expected a conflict between overlapping downloads");
+  await replies[busy].body?.cancel();
+  await verifyAndAck(replies[1 - busy], files[1 - busy]);
+  await verifyAndAck(await getFile(files[busy]), files[busy]);
+
+  const poll = await call(`${bot}/getUpdates?limit=1&timeout=0`, {
+    method: "GET",
+  });
+  check(poll.ok, "Polling failed after download");
+  const batch = await poll.json();
   check(
-    conflict.description === "Conflict: another download is active",
-    "Unexpected conflict",
+    batch.ok === true && Array.isArray(batch.result),
+    "Expected an update batch",
   );
-  const { result } = await replies[winner].json();
-  const path = resolve(result.file_path);
-  check(
-    path.startsWith(`/var/lib/telegram/downloads/${token}/`),
-    "Unexpected download directory",
-  );
-  const info = await stat(path);
-  check(
-    info.isFile() &&
-      info.uid === 10001 &&
-      info.gid === 10001 &&
-      (info.mode & 0o007) === 0,
-    "Unexpected file ownership or other-user permissions",
-  );
-  check(
-    info.size === result.file_size && info.size > 20 * 1024 * 1024,
-    "Unexpected download size",
-  );
-  const digest = createHash("sha256");
-  for await (const chunk of createReadStream(path)) digest.update(chunk);
-  check(
-    digest.digest("hex") === files[winner].sha256,
-    "Downloaded bytes differ from fixture",
-  );
-  const retry = await getFile(files[busy]);
-  check(retry.ok, "The staging slot stayed busy after completion");
 }
 
-// Never print an exception from fetch, JSON parsing or a filesystem operation:
-// it can include a token-bearing URL, path or a fragment of the fixture.
-try {
-  await run();
-  console.log(
-    "Concurrent getFile, slot reuse and cross-UID download verified.",
-  );
-} catch (error) {
-  console.error(
-    error instanceof CheckFailure
-      ? error.message
-      : "Telegram transfer check failed while reading the fixture, server or shared file.",
-  );
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    await checkTransfer(await json(process.stdin));
+    console.log("Both downloads verified and acknowledged. Polling resumed.");
+  } catch (error) {
+    console.error(
+      error instanceof CheckFailure
+        ? error.message
+        : "Telegram transfer check failed.",
+    );
+    process.exitCode = 1;
+  }
 }

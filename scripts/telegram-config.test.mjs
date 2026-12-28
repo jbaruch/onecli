@@ -66,8 +66,9 @@ test("the rendered Telegram stack connects two distinct addresses to the shared 
 test("the supervisor propagates failures with an actionable diagnostic", () => {
   for (const code of [0, 23]) {
     const result = spawnSync(
-      "./telegram-supervisor.sh",
+      "bash",
       [
+        "./telegram-supervisor.sh",
         "sh",
         "-c",
         `echo synthetic-token; echo synthetic-token >&2; exit ${code}`,
@@ -84,7 +85,7 @@ test("the supervisor propagates failures with an actionable diagnostic", () => {
 
 test("a failed TERM is reported and the supervisor still returns the child's status", () => {
   const result = spawnSync(
-    "sh",
+    "bash",
     [
       "-c",
       `
@@ -108,8 +109,9 @@ test("a failed TERM is reported and the supervisor still returns the child's sta
 
 test("container shutdown lets the server flush before the supervisor exits", async () => {
   const child = spawn(
-    "./telegram-supervisor.sh",
+    "bash",
     [
+      "./telegram-supervisor.sh",
       process.execPath,
       "-e",
       `

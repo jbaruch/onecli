@@ -1,9 +1,5 @@
 #!/bin/sh
-set -eu
-# Alpine ash supports pipefail, but some host /bin/sh versions lack it.
-if (set -o pipefail) 2>/dev/null; then
-    set -o pipefail
-fi
+set -euo pipefail
 
 # The launcher execs this supervisor with only the two app credentials.
 child=

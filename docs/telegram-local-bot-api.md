@@ -59,6 +59,10 @@ It needs Linux openat2 and one gateway process per mount.
    every 30 seconds. Gateway restart invalidates handles and clears orphaned
    downloads. Request a fresh handle after a 404.
 
+A poll containing the actual bot token in chat text returns 502 while that update
+is pending. The gateway withholds the batch to keep the token inside OneCLI.
+Treat a token posted in chat as exposed and rotate it in the vault.
+
 ## Cutover gate
 
 Keep production hosted until NanoClaw supports this contract and a test bot
@@ -70,29 +74,33 @@ drain again, confirm local `logOut`, disable the route and wait at least ten
 minutes before logging in on the hosted service. Reconcile an ambiguous
 logout before switching. Never run both logins to test availability.
 
-## Test the patched server before cutover
+## Test a transfer through OneCLI before cutover
 
 Use a disposable stack and a dedicated test bot already logged in locally.
-Choose two distinct uncached videos above 20 MiB with known SHA-256 digests.
-Run the following from the checkout on the test Docker context, setting
-`COMPOSE_PROJECT_NAME` to the test stack's project.
-Supply one JSON object on standard input from the test credential provider with
-a `token` and a two-element `files` array. Each entry supplies `file_id` and
-`sha256`. Keep it out of command arguments,
-shell history, and files. Use a fresh fixture for each run.
+Pause its poller and choose two distinct uncached videos above 20 MiB with known
+SHA-256 digests. Run the check in the dedicated bot's existing OneCLI session
+with its Telegram grant. Use a Node release that supports `--use-env-proxy`.
+The fixture contains only the numeric bot ID, file IDs and expected digests.
 
 ```sh
-docker run --rm -i --read-only --user 10002:10002 --group-add 10001 \
-  --network "${COMPOSE_PROJECT_NAME}_telegram-private" \
-  --mount "type=volume,src=${COMPOSE_PROJECT_NAME}_telegram-downloads,dst=/var/lib/telegram/downloads,readonly" \
-  --entrypoint node "$(docker inspect --format '{{.Image}}' onecli-api)" \
-  --input-type=module -e "$(cat scripts/telegram-transfer-check.mjs)"
+onecli exec -- node --use-env-proxy scripts/telegram-transfer-check.mjs <<'JSON'
+{
+  "bot_id": "123456789",
+  "files": [
+    { "file_id": "<first file ID>", "sha256": "<first SHA-256>" },
+    { "file_id": "<second file ID>", "sha256": "<second SHA-256>" }
+  ]
+}
+JSON
 ```
 
-The check sends overlapping requests directly to the Bot API, verifies the
-busy response and subsequent slot reuse, and hashes the downloaded bytes as
-a different UID with only the shared group granting access. Dispose of the
-test stack and its volumes after the transfer.
+The check requests both files through the gateway, expects a 409 for one and
+streams the other from its opaque handle. It checks length and digest before
+acknowledging, retries the busy file, then checks polling with no offset.
+The gateway reads the media under its normal UID and shared group. A 409 here
+verifies the client-visible limit. The gateway can return it before the
+request reaches TDLib, so this check cannot isolate the server's own limit.
+Dispose of the test stack and its volumes after the transfer.
 
 ## Image maintenance
 

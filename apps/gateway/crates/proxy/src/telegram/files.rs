@@ -406,7 +406,11 @@ mod tests {
                 "/bot42:fixture/sendMessage",
                 post(|description: String| async move {
                     (
-                        Status::BAD_REQUEST,
+                        if description.starts_with("Forbidden: ") {
+                            Status::FORBIDDEN
+                        } else {
+                            Status::BAD_REQUEST
+                        },
                         Json(json!({"ok":false,"description":description})),
                     )
                 }),
@@ -464,14 +468,22 @@ mod tests {
         for upstream in [
             "Bad Request: can't parse entities: Unsupported start tag 42:fixture",
             "Bad Request: message to be replied not found",
+            "Bad Request: message is not modified: 42:fixture",
+            "Bad Request: chat not found",
+            "Forbidden: bot was blocked by the user",
             "Bad Request: unexpected diagnostic containing 42:fixture",
         ] {
             let reply = call("sendMessage", upstream).await.unwrap();
-            assert_eq!(reply.status(), 400);
+            let code = if upstream.starts_with("Forbidden: ") {
+                403
+            } else {
+                400
+            };
+            assert_eq!(reply.status().as_u16(), code);
             let bytes = reply.into_body().collect().await.unwrap().to_bytes();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["ok"], false);
-            assert_eq!(body["error_code"], 400);
+            assert_eq!(body["error_code"], code);
             reasons.push(body["description"].as_str().unwrap().to_owned());
         }
         assert_eq!(
@@ -479,6 +491,9 @@ mod tests {
             [
                 "Bad Request: can't parse entities",
                 "Bad Request: message to be replied not found",
+                "Bad Request: message is not modified",
+                "Bad Request: chat not found",
+                "Forbidden: bot was blocked by the user",
                 "Telegram rejected request",
             ]
         );

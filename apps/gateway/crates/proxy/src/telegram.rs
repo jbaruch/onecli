@@ -276,6 +276,13 @@ impl Local {
                 {
                     "Bad Request: message to be replied not found"
                 }
+                Status::BAD_REQUEST if kind == "message is not modified" => {
+                    "Bad Request: message is not modified"
+                }
+                Status::BAD_REQUEST if reason == "chat not found" => "Bad Request: chat not found",
+                Status::FORBIDDEN if reason == "Forbidden: bot was blocked by the user" => {
+                    "Forbidden: bot was blocked by the user"
+                }
                 _ => "Telegram rejected request",
             };
             let mut safe =
