@@ -48,6 +48,7 @@ mod session_stream;
 #[cfg(test)]
 mod shared_github_source_pg_test;
 pub mod stale_token;
+pub mod telegram;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod throttle;

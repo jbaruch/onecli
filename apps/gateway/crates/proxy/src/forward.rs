@@ -1349,6 +1349,83 @@ async fn forward_request_metered(
         None => forward_body,
     };
 
+    // The row the request log records for a forwarded request: status and
+    // latency as the agent receives them, the injection facts, and the manual
+    // approval outcome. Called once: either for the GitHub guidance below or
+    // for the normal path, both answering for a request that was really sent.
+    let forwarded_meta = |status: u16| {
+        let mut meta = hooks::request_meta(
+            proxy_ctx,
+            host,
+            method.as_str(),
+            &path,
+            status,
+            start.elapsed().as_millis() as u32,
+        )?;
+        meta.injection_count = injection_count as u16;
+        meta.injected = injection_count > 0;
+        meta.service_refs = service_refs;
+        hooks::attribute_to_connection(&mut meta, rules, injection_count);
+        meta.connection_label = rules.connection_label.clone();
+        if let Some((log_id, approved)) = approval_decision() {
+            meta.existing_log_id = log_id;
+            meta.decision = Some(approved);
+        }
+        meta.matched_rule = matched_rule.clone();
+        Some(meta)
+    };
+
+    let record_call = || {
+        hooks::record_call(
+            meter,
+            rules,
+            proxy_ctx,
+            injection_count,
+            &uuid::Uuid::new_v4().to_string(),
+        );
+    };
+
+    // Only the authorized, rewritten path can select the private transport.
+    // Keep it outside the normal send, retry and response-history machinery.
+    if super::telegram::intercept(policy_host, &path, &upstream_path)
+        || super::telegram::intercept(host, &path, &upstream_path)
+    {
+        let reply = if inject::secret_ids_on_path(&injection_rules, &path).is_empty()
+            || injection_count == 0
+            || !common::util::strip_port(policy_host).eq_ignore_ascii_case("api.telegram.org")
+        {
+            super::telegram::error(StatusCode::FORBIDDEN)
+        } else {
+            super::telegram::handle(
+                host,
+                scheme,
+                &path,
+                &upstream_path,
+                proxy_ctx.workspace_id.as_deref(),
+                method.clone(),
+                &headers,
+                forward_body,
+                record_call,
+            )
+            .await
+        };
+        if let Some(mut meta) = forwarded_meta(reply.status().as_u16()) {
+            if path.starts_with("/file/") {
+                meta.path = "/file/onecli".into();
+            }
+            telemetry::on_request(meta.into_event());
+        }
+        return Ok(reply.map(|body| match body {
+            Either::Right(stream) => Either::Right(http_body_util::StreamBody::new(watch_session(
+                Box::pin(stream),
+                proxy_ctx,
+                engine,
+                host,
+            ))),
+            other => other,
+        }));
+    }
+
     // ── Forward to upstream ──────────────────────────────────────────
     // Every guidance answer below replaces the upstream response and returns
     // before the normal telemetry at the end of this function, so it records
@@ -1473,13 +1550,7 @@ async fn forward_request_metered(
     // above (a refused destination, a failed connect, no answer in time) is
     // not metered. The id is made here by the gateway and is the meter's
     // alone: nothing the agent sends can set or repeat it.
-    hooks::record_call(
-        meter,
-        rules,
-        proxy_ctx,
-        injection_count,
-        &uuid::Uuid::new_v4().to_string(),
-    );
+    record_call();
 
     // The provider refused the access token the gateway injected, though its
     // stored expiry had not passed (Salesforce ends tokens with the org's
@@ -1702,32 +1773,6 @@ async fn forward_request_metered(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
 
-    // The row the request log records for a forwarded request: status and
-    // latency as the agent receives them, the injection facts, and the manual
-    // approval outcome. Called once: either for the GitHub guidance below or
-    // for the normal path, both answering for a request that was really sent.
-    let forwarded_meta = |status: u16| {
-        let mut meta = hooks::request_meta(
-            proxy_ctx,
-            host,
-            method.as_str(),
-            &path,
-            status,
-            start.elapsed().as_millis() as u32,
-        )?;
-        meta.injection_count = injection_count as u16;
-        meta.injected = injection_count > 0;
-        meta.service_refs = service_refs;
-        hooks::attribute_to_connection(&mut meta, rules, injection_count);
-        meta.connection_label = rules.connection_label.clone();
-        if let Some((log_id, approved)) = approval_decision() {
-            meta.existing_log_id = log_id;
-            meta.decision = Some(approved);
-        }
-        meta.matched_rule = matched_rule;
-        Some(meta)
-    };
-
     // GitHub organization access: an organization refused the GitHub OAuth
     // connection's token (not approved / not SSO-authorized). See
     // `github_org_access`: the refusal is answered with guidance instead of
@@ -1817,10 +1862,28 @@ async fn forward_request_metered(
         Some(meta) => hooks::track_and_wrap(meta, upstream_stream),
         None => Box::pin(hooks::untracked(upstream_stream)),
     };
+    let body_stream = watch_session(body_stream, proxy_ctx, engine, host);
+    let body = http_body_util::StreamBody::new(body_stream);
+    let mut response = Response::new(Either::Right(body));
+    *response.status_mut() = status;
+
+    for (name, value) in forwarded_headers(&resp_headers, is_forwarded_response_header) {
+        response.headers_mut().append(name.clone(), value.clone());
+    }
+
+    Ok(response)
+}
+
+fn watch_session(
+    body_stream: hooks::BodyStream,
+    proxy_ctx: &ProxyContext,
+    engine: &crate::connect::PolicyEngine,
+    host: &str,
+) -> hooks::BodyStream {
     // "Ended" means ended for an answer in flight too: the body is cut,
     // with an error, when its session stops (`session_stream`). All three
     // ways in pass here.
-    let body_stream = match (
+    match (
         &proxy_ctx.organization_id,
         &proxy_ctx.workspace_id,
         &proxy_ctx.session_id,
@@ -1846,17 +1909,7 @@ async fn forward_request_metered(
             })
         }
         _ => body_stream,
-    };
-
-    let body = http_body_util::StreamBody::new(body_stream);
-    let mut response = Response::new(Either::Right(body));
-    *response.status_mut() = status;
-
-    for (name, value) in forwarded_headers(&resp_headers, is_forwarded_response_header) {
-        response.headers_mut().append(name.clone(), value.clone());
     }
-
-    Ok(response)
 }
 
 /// The upstream body as a stream, so a peeked head can be replayed in front of
@@ -2980,6 +3033,57 @@ pub(crate) mod tests {
         });
 
         gateway_addr
+    }
+
+    #[tokio::test]
+    async fn telegram_handles_require_a_grant_and_never_fall_through_when_off() {
+        fn granted() -> ResolvedRules {
+            ResolvedRules {
+                injection_rules: vec![inject::InjectionRule {
+                    path_pattern: "/file/bot42:onecli-managed/*".into(),
+                    injections: vec![inject::Injection::SetPath {
+                        template: "/file/bot{value}".into(),
+                        value: "42:fixture".into(),
+                    }],
+                    service: Some(common::service_ref::ServiceRef::secret("fixture")),
+                    secret: None,
+                    allow_plain_http: false,
+                }],
+                ..permissive_rules()
+            }
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("api.telegram.org", "127.0.0.1:443".parse().unwrap())
+            .build()
+            .unwrap();
+        for (rules, status) in [
+            (permissive_rules as fn() -> ResolvedRules, 403),
+            (granted, 404),
+        ] {
+            for method in [hyper::Method::GET, hyper::Method::DELETE] {
+                let gateway = gateway_serving_one_request_via(
+                    "api.telegram.org".into(),
+                    "https",
+                    rules,
+                    client.clone(),
+                )
+                .await;
+                let response = client
+                    .request(
+                        method,
+                        format!(
+                            "http://{gateway}/file/bot42:onecli-managed/onecli/{}",
+                            "a".repeat(32)
+                        ),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(!response.text().await.unwrap().contains("42:fixture"));
+            }
+        }
     }
 
     /// A GitHub App request's row names the app, not the `github` its shared

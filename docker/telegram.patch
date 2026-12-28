@@ -1,0 +1,77 @@
+--- a/telegram-bot-api/Client.cpp
++++ b/telegram-bot-api/Client.cpp
+@@ -9914,7 +9914,7 @@
+   if (!is_file_being_downloaded(file_id)) {
+     return;
+   }
+-  if (!parameters_->local_mode_ && file->local_->downloaded_size_ > MAX_DOWNLOAD_FILE_SIZE) {
++  if (file->local_->downloaded_size_ > 2000000000) {
+     if (file->local_->is_downloading_active_) {
+       send_request(make_object<td_api::cancelDownloadFile>(file_id, false),
+                    td::make_unique<TdOnCancelDownloadFileCallback>());
+@@ -11342,9 +11342,9 @@
+                                                              td::Slice file_id, bool force_file) const {
+   if (!file_id.empty()) {
+     if (parameters_->local_mode_) {
+-      td::Slice file_protocol{"file:/"};
+-      if (td::begins_with(file_id, file_protocol)) {
+-        return make_object<td_api::inputFileLocal>(get_local_file_path(file_id.substr(file_protocol.size())));
++      // OneCLI permits multipart bytes, never client-selected local files.
++      if (td::begins_with(file_id, "file:") || td::begins_with(file_id, "/")) {
++        return nullptr;
+       }
+     }
+     td::Slice attach_protocol{"attach://"};
+@@ -17816,8 +17816,7 @@
+ }
+
+ void Client::do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query) {
+-  if (!parameters_->local_mode_ &&
+-      td::max(file->expected_size_, file->local_->downloaded_size_) > MAX_DOWNLOAD_FILE_SIZE) {  // speculative check
++  if (td::max(file->expected_size_, file->local_->downloaded_size_) > 2000000000) {  // speculative check
+     return fail_query(400, "Bad Request: file is too big", std::move(query));
+   }
+
+--- a/td/tdutils/td/utils/port/path.cpp
++++ b/td/tdutils/td/utils/port/path.cpp
+@@ -21,6 +21,7 @@
+
+ #if TD_PORT_POSIX
+
++#include <cstring>
+ #include <dirent.h>
+ #include <limits.h>
+ #include <stdio.h>
+@@ -104,6 +105,9 @@
+ #if TD_PORT_POSIX
+
+ Status mkdir(CSlice dir, int32 mode) {
++  if (std::strncmp(dir.c_str(), "/var/lib/telegram/downloads/", sizeof("/var/lib/telegram/downloads/") - 1) == 0) {
++    mode = 0770;
++  }
+   int mkdir_res = [&] {
+     int res;
+     do {
+@@ -222,6 +226,10 @@
+   int fd = detail::skip_eintr([&] { return ::mkstemp(&file_pattern[0]); });
+   if (fd == -1) {
+     return OS_ERROR(PSLICE() << "Can't create temporary file \"" << file_pattern << '"');
++  }
++  if (file_pattern.find("/var/lib/telegram/downloads/") == 0 && fchmod(fd, 0640) != 0) {
++    close(fd);
++    return Status::Error("Cannot share download");
+   }
+   if (close(fd)) {
+     return OS_ERROR(PSLICE() << "Can't close temporary file \"" << file_pattern << '"');
+--- a/td/tdutils/td/utils/port/FileFd.cpp
++++ b/td/tdutils/td/utils/port/FileFd.cpp
+@@ -117,6 +117,9 @@
+ }
+
+ Result<FileFd> FileFd::open(CSlice filepath, int32 flags, int32 mode) {
++  if (std::strncmp(filepath.c_str(), "/var/lib/telegram/downloads/", sizeof("/var/lib/telegram/downloads/") - 1) == 0) {
++    mode = 0640;
++  }
+   if (flags & ~(Write | Read | Truncate | Create | Append | CreateNew | Direct | WinStat)) {
+     return Status::Error(PSLICE() << "File \"" << filepath << "\" has failed to be " << PrintFlags{flags});
+   }

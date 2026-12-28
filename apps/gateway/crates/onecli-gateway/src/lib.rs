@@ -257,6 +257,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         shared_store.as_deref(),
     ))
     .await;
+    proxy::telegram::start()?;
     let telemetry_pool = pool.clone();
     // The pool itself moves into the PolicyEngine below, and that moves into
     // the server, so the shutdown sequence needs its own handle to close it.

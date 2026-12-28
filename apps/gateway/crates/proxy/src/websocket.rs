@@ -252,6 +252,12 @@ pub async fn handle_websocket(
     let (injection_count, service_refs) =
         inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
 
+    if super::telegram::intercept(policy_host, &path, &upstream_path)
+        || super::telegram::intercept(host, &path, &upstream_path)
+    {
+        return Ok(super::telegram::error(StatusCode::FORBIDDEN));
+    }
+
     let hostname = common::util::strip_port(host);
     let port = host
         .split(':')

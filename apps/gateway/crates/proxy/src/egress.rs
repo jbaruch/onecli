@@ -414,6 +414,11 @@ impl EgressPolicy {
     /// May the gateway dial `ip`, reached by asking for `host`?
     pub fn permits(&self, host: &str, ip: IpAddr) -> bool {
         let ip = canonical(ip);
+        // The local Bot API is reachable only through the post-grant client,
+        // even by IP, DNS alias or an operator-wide private CIDR allowance.
+        if host.eq_ignore_ascii_case("telegram-bot-api") || ip == crate::telegram::ADDRESS {
+            return false;
+        }
         match classify(ip) {
             None => true,
             Some(Restricted::Internal) => self.host_allowed(host) || self.net_allows(ip, false),
@@ -969,6 +974,15 @@ mod tests {
         // An embedded PUBLIC address is public.
         assert_eq!(classify(ip("::ffff:8.8.8.8")), None);
         assert_eq!(classify(ip("64:ff9b::8.8.8.8")), None);
+    }
+
+    #[test]
+    fn private_telegram_listener_is_never_a_proxy_destination() {
+        let (policy, _) = EgressPolicy::parse("172.16.0.0/12, telegram-bot-api");
+        assert!(!policy.permits("telegram-bot-api", ip("172.30.251.2")));
+        assert!(!policy.permits("alias", ip("::ffff:172.30.251.2")));
+        assert!(!policy.permits("172.30.251.2", ip("172.30.251.2")));
+        assert!(policy.permits("another-service", ip("172.30.251.3")));
     }
 
     #[test]

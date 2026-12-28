@@ -23,6 +23,9 @@ pub(super) async fn launch() -> Result<()> {
         .map_err(|_| anyhow!("cannot read Telegram app credentials"))?;
     let mut server = Command::new("/usr/local/bin/telegram-bot-api");
     configure(&mut server, &id, &hash)?;
+    // The launcher is about to exec. Allow group access where TDLib
+    // explicitly requests it for the shared download mount.
+    unsafe { libc::umask(0o007) };
     Err(server.exec()).context("cannot start Telegram Bot API server")
 }
 
@@ -70,6 +73,7 @@ fn configure(server: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
     // Even a diagnostic from the server can include a credential or bot path.
     server.args([
         "--local",
+        "--http-ip-address=172.30.251.2",
         "--dir=/var/lib/telegram",
         "--temp-dir=/var/lib/telegram",
         "--files-dir=/var/lib/telegram/downloads",
@@ -134,11 +138,12 @@ mod tests {
         child.args([
             "-c",
             r#"
-            test "$#" = 3 || exit 4
+            test "$#" = 4 || exit 4
             test "$0" = --local || exit 5
-            test "$1" = --dir=/var/lib/telegram || exit 6
-            test "$2" = --temp-dir=/var/lib/telegram || exit 8
-            test "$3" = --files-dir=/var/lib/telegram/downloads || exit 7
+            test "$1" = --http-ip-address=172.30.251.2 || exit 9
+            test "$2" = --dir=/var/lib/telegram || exit 6
+            test "$3" = --temp-dir=/var/lib/telegram || exit 8
+            test "$4" = --files-dir=/var/lib/telegram/downloads || exit 7
             test "$TELEGRAM_API_ID" = 12345678 || exit 1
             test "$TELEGRAM_API_HASH" = aabbccdd || exit 2
             test -z "${SECRET_ENCRYPTION_KEY+x}" || exit 3

@@ -1,0 +1,570 @@
+//! One process owns the mount's claims. Paths returned by TDLib are untrusted.
+//! All operations below the trusted mount are relative to open directories.
+use super::{Reply, Status, ROOT};
+use context::{BodyError, BodyStream};
+use http_body_util::{Either, Full, StreamBody};
+use hyper::{
+    body::{Bytes, Frame},
+    Method, Response,
+};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+};
+use uuid::Uuid;
+
+const MAX: u64 = 2_000_000_000;
+const IDLE: Duration = Duration::from_secs(900);
+const PRIVATE: &str = ".claims";
+
+pub(super) struct Store {
+    root: File,
+    private: File,
+    staging: AsyncMutex<()>,
+    readers: Arc<tokio::sync::Semaphore>,
+    claims: Mutex<HashMap<String, Claim>>,
+}
+
+struct Claim {
+    vault: String,
+    id: String,
+    inode: u64,
+    len: u64,
+    state: Arc<AsyncMutex<State>>,
+}
+struct State {
+    last: Instant,
+    complete: bool,
+    deleted: bool,
+}
+
+fn beneath(dir: &File, path: &Path, flags: OFlags) -> Result<File, Status> {
+    fs::openat2(
+        dir,
+        path,
+        flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map(File::from)
+    .map_err(|_| Status::FORBIDDEN)
+}
+
+fn regular(dir: &File, path: &Path) -> Result<(File, u64, u64), Status> {
+    let file = beneath(dir, path, OFlags::RDONLY)?;
+    let m = file.metadata().map_err(|_| Status::NOT_FOUND)?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(Status::FORBIDDEN);
+    }
+    Ok((file, m.ino(), m.len()))
+}
+
+fn remove(dir: &File, name: &str) -> Result<(), Status> {
+    match fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(_) => Err(Status::SERVICE_UNAVAILABLE),
+    }
+}
+
+// Never descend through a symlink or another mount. Only the dedicated
+// download mount is walked. Leave TDLib's directory structure in place.
+fn sweep(dir: &File, startup: bool, depth: usize) -> Result<(), Status> {
+    let entries = fs::Dir::read_from(dir).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if matches!(name, "." | "..") || (depth == 0 && name == PRIVATE && !startup) {
+            continue;
+        }
+        let Ok(file) = beneath(dir, Path::new(name), OFlags::RDONLY) else {
+            continue;
+        };
+        let Ok(m) = file.metadata() else { continue };
+        if m.is_dir() && depth < 8 {
+            sweep(&file, startup, depth + 1)?;
+        } else if m.is_file()
+            && (startup
+                || m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= IDLE))
+        {
+            remove(dir, name)?;
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    // Refuse a missing mount or an unbounded fallback to the root filesystem
+    // before doing any cleanup. A second gateway must not sweep live claims.
+    pub(super) fn mount() -> Result<Self, Status> {
+        let root = File::open(ROOT).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        let stat = fs::fstatvfs(&root).map_err(|_| Status::INSUFFICIENT_STORAGE)?;
+        let capacity = stat.f_blocks.saturating_mul(stat.f_frsize);
+        if !(MAX..=4 * 1024 * 1024 * 1024).contains(&capacity)
+            || stat.f_files == 0
+            || stat.f_files > 8192
+        {
+            return Err(Status::INSUFFICIENT_STORAGE);
+        }
+        Self::open(root)
+    }
+
+    fn open(root: File) -> Result<Self, Status> {
+        fs::flock(&root, fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        match fs::mkdirat(&root, PRIVATE, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+            Err(_) => return Err(Status::SERVICE_UNAVAILABLE),
+        }
+        let private = beneath(&root, Path::new(PRIVATE), OFlags::DIRECTORY)?;
+        sweep(&root, true, 0)?;
+        Ok(Self {
+            root,
+            private,
+            staging: AsyncMutex::new(()),
+            readers: Arc::new(tokio::sync::Semaphore::new(4)),
+            claims: Mutex::default(),
+        })
+    }
+
+    pub(super) fn reserve(&self, id: &str) -> Result<tokio::sync::MutexGuard<'_, ()>, Status> {
+        let permit = self.staging.try_lock().map_err(|_| Status::CONFLICT)?;
+        let claims = self.claims.lock().unwrap();
+        if claims.values().any(|c| c.id == id) {
+            return Err(Status::CONFLICT);
+        }
+        let stat = fs::fstatvfs(&self.root).map_err(|_| Status::INSUFFICIENT_STORAGE)?;
+        if claims.len() >= 4096
+            || stat.f_bavail.saturating_mul(stat.f_frsize) < MAX
+            || stat.f_favail < 16
+        {
+            return Err(Status::INSUFFICIENT_STORAGE);
+        }
+        Ok(permit)
+    }
+
+    pub(super) fn claim(
+        &self,
+        vault: &str,
+        id: String,
+        token: &str,
+        path: &str,
+    ) -> Result<(String, u64), Status> {
+        let rel = path
+            .strip_prefix(ROOT)
+            .and_then(|p| p.strip_prefix('/'))
+            .ok_or(Status::FORBIDDEN)?;
+        let (bot, rest) = rel.split_once('/').ok_or(Status::FORBIDDEN)?;
+        if (bot != token && bot != token.replace(':', "~"))
+            || rest.split('/').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(Status::FORBIDDEN);
+        }
+        let (parent, name) = rel.rsplit_once('/').ok_or(Status::FORBIDDEN)?;
+        let dir = beneath(&self.root, Path::new(parent), OFlags::DIRECTORY)?;
+        let (_original, inode, len) = regular(&dir, Path::new(name))?;
+        let handle = Uuid::new_v4().simple().to_string();
+        fs::renameat_with(&dir, name, &self.private, &handle, RenameFlags::NOREPLACE)
+            .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        let claimed = regular(&self.private, Path::new(&handle));
+        if !matches!(claimed, Ok((_, i, l)) if (i, l) == (inode, len)) {
+            remove(&self.private, &handle)?;
+            return Err(Status::FORBIDDEN);
+        }
+        if len > MAX {
+            remove(&self.private, &handle)?;
+            return Err(Status::PAYLOAD_TOO_LARGE);
+        }
+        let state = Arc::new(AsyncMutex::new(State {
+            last: Instant::now(),
+            complete: false,
+            deleted: false,
+        }));
+        self.claims.lock().unwrap().insert(
+            handle.clone(),
+            Claim {
+                vault: vault.into(),
+                id,
+                inode,
+                len,
+                state,
+            },
+        );
+        Ok((handle, len))
+    }
+
+    pub(super) fn expire(&self) {
+        self.claims.lock().unwrap().retain(|handle, claim| {
+            let Ok(state) = claim.state.try_lock() else {
+                return true;
+            };
+            state.last.elapsed() < IDLE
+                || (!state.deleted && remove(&self.private, handle).is_err())
+        });
+        if let Ok(_permit) = self.staging.try_lock() {
+            if sweep(&self.root, false, 0).is_err() {
+                tracing::warn!("Telegram orphan cleanup failed")
+            }
+        }
+    }
+
+    pub(super) fn access(&self, vault: &str, method: &Method, tail: &str) -> Result<Reply, Status> {
+        let handle = tail.strip_prefix("onecli/").ok_or(Status::FORBIDDEN)?;
+        if handle.len() != 32 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Status::BAD_REQUEST);
+        }
+        let mut claims = self.claims.lock().unwrap();
+        let claim = claims.get_mut(handle).ok_or(Status::NOT_FOUND)?;
+        if claim.vault != vault {
+            return Err(Status::FORBIDDEN);
+        }
+        let mut state = claim
+            .state
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Status::CONFLICT)?;
+        if state.last.elapsed() >= IDLE {
+            return Err(Status::NOT_FOUND);
+        }
+        if method == Method::DELETE {
+            if !state.complete {
+                return Err(Status::CONFLICT);
+            }
+            if !state.deleted {
+                remove(&self.private, handle)?;
+                state.deleted = true;
+                state.last = Instant::now();
+                claim.id.clear();
+            }
+            let mut reply = Response::new(Either::Left(Full::new(Bytes::new())));
+            *reply.status_mut() = Status::NO_CONTENT;
+            return Ok(reply);
+        }
+        if method != Method::GET {
+            return Err(Status::METHOD_NOT_ALLOWED);
+        }
+        if state.deleted {
+            return Err(Status::NOT_FOUND);
+        }
+        let (file, inode, len) = regular(&self.private, Path::new(handle))?;
+        if inode != claim.inode || len != claim.len || len > MAX {
+            return Err(Status::FORBIDDEN);
+        }
+        let permit = self
+            .readers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::TOO_MANY_REQUESTS)?;
+        state.complete = len == 0;
+        let reader = Reader {
+            _permit: permit,
+            file: file.into(),
+            left: len,
+            state,
+        };
+        let stream: BodyStream = Box::pin(futures_util::stream::try_unfold(
+            reader,
+            |mut reader| async move {
+                if reader.left == 0 {
+                    return Ok(None);
+                }
+                let mut buf = vec![0; reader.left.min(64 * 1024) as usize];
+                reader
+                    .file
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|_| BodyError::LocalFile)?;
+                reader.left -= buf.len() as u64;
+                reader.state.complete = reader.left == 0;
+                Ok(Some((Frame::data(Bytes::from(buf)), reader)))
+            },
+        ));
+        Ok(Response::builder()
+            .header("content-length", len)
+            .header("content-type", "application/octet-stream")
+            .header("cache-control", "no-store")
+            .body(Either::Right(StreamBody::new(stream)))
+            .unwrap())
+    }
+}
+
+// The stream owns the exclusive lock. Cancellation, read failure and normal
+// completion all restart the idle timer, with no task running ahead of demand.
+struct Reader {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    file: tokio::fs::File,
+    left: u64,
+    state: OwnedMutexGuard<State>,
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.state.last = Instant::now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::{fs as disk, os::unix::fs::symlink, path::PathBuf};
+
+    const TOKEN: &str = "42:fixture";
+    const PATH: &str = "/var/lib/telegram/downloads/42:fixture/video/movie";
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            disk::create_dir_all(dir.join("42:fixture/video")).unwrap();
+            Self(dir)
+        }
+        fn movie(&self) -> PathBuf {
+            self.0.join("42:fixture/video/movie")
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            disk::remove_dir_all(&self.0).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn polling_uses_the_private_client_and_suppresses_server_diagnostics() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        let fixture = Fixture::new();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            reqwest::Proxy::all(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let app = Router::new()
+            .route(
+                "/bot42:fixture/getUpdates",
+                post(|| async { Json(json!({"ok":true,"result":[{"update_id":17}]})) }),
+            )
+            .route(
+                "/bot42:fixture/sendMessage",
+                post(|| async {
+                    (
+                        Status::TOO_MANY_REQUESTS,
+                        Json(json!({"ok":false,"description":PATH,"parameters":{"retry_after":5}})),
+                    )
+                }),
+            )
+            .route(
+                "/bot42:fixture/getMe",
+                post(|| async { Json(json!({"ok":true,"result":PATH})) }),
+            );
+        let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let local = super::super::Local {
+            id: "42".into(),
+            files: Store::open(File::open(&fixture.0).unwrap()).unwrap(),
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .proxy(proxy)
+                .build()
+                .unwrap(),
+        };
+        let headers = hyper::HeaderMap::new();
+        let call = |tail| {
+            local.send(
+                super::super::Target {
+                    file: false,
+                    token: TOKEN,
+                    tail,
+                },
+                "a",
+                Method::POST,
+                &headers,
+                "{}".into(),
+                || (),
+            )
+        };
+        let poll = call("getUpdates").await.unwrap();
+        assert_eq!(poll.status(), 200);
+        let failure = call("sendMessage").await.unwrap();
+        assert_eq!(failure.status(), 429);
+        let data = failure.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert!(!body.to_string().contains(TOKEN));
+        assert_eq!(body["parameters"]["retry_after"], 5);
+        assert!(matches!(call("getMe").await, Err(Status::BAD_GATEWAY)));
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(
+            call("getUpdates").await,
+            Err(Status::SERVICE_UNAVAILABLE)
+        ));
+    }
+
+    #[tokio::test]
+    async fn large_get_file_retry_and_ack() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        let fixture = Fixture::new();
+        let files = Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        let bytes = vec![73u8; 21 * 1024 * 1024];
+        disk::write(fixture.movie(), &bytes).unwrap();
+        // A test-only HTTP proxy captures the private client's request.
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            reqwest::Proxy::all(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let app = Router::new().route(
+            "/bot42:fixture/getFile",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body, json!({"file_id":"movie"}));
+                Json(json!({"ok":true,"result":{"file_id":"movie","file_path":PATH}}))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let local = super::super::Local {
+            id: "42".into(),
+            files,
+            client: reqwest::Client::builder().proxy(proxy).build().unwrap(),
+        };
+        let reply = local
+            .send(
+                super::super::Target {
+                    file: false,
+                    token: TOKEN,
+                    tail: "getFile",
+                },
+                "a",
+                Method::POST,
+                &hyper::HeaderMap::new(),
+                r#"{"file_id":"movie"}"#.into(),
+                || (),
+            )
+            .await
+            .unwrap();
+        task.abort();
+        let data = reply.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert!(!body.to_string().contains(TOKEN));
+        let path = body["result"]["file_path"].as_str().unwrap();
+        assert!(path.starts_with("onecli/"));
+        assert_eq!(body["result"]["file_size"], bytes.len());
+        assert!(!fixture.movie().exists());
+        let store = &local.files;
+        assert!(matches!(store.reserve("movie"), Err(Status::CONFLICT)));
+        let get = || store.access("a", &Method::GET, path);
+        let ack = || store.access("a", &Method::DELETE, path);
+        assert!(matches!(
+            store.access("b", &Method::GET, path),
+            Err(Status::FORBIDDEN)
+        ));
+        assert!(matches!(ack(), Err(Status::CONFLICT)));
+        let mut partial = get().unwrap().into_body();
+        assert!(
+            partial
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .data_ref()
+                .unwrap()
+                .len()
+                <= 65536
+        );
+        assert!(matches!(get(), Err(Status::CONFLICT)));
+        assert!(matches!(ack(), Err(Status::CONFLICT)));
+        store.expire();
+        drop(partial);
+        assert!(matches!(ack(), Err(Status::CONFLICT)));
+        let retry = get().unwrap();
+        assert_eq!(retry.headers()["content-length"], bytes.len().to_string());
+        assert_eq!(retry.into_body().collect().await.unwrap().to_bytes(), bytes);
+        // A fresh download at the original path must survive the ack.
+        disk::write(fixture.movie(), b"next").unwrap();
+        for _ in 0..2 {
+            assert_eq!(ack().unwrap().status(), Status::NO_CONTENT)
+        }
+        assert!(matches!(get(), Err(Status::NOT_FOUND)));
+        assert!(store.reserve("movie").is_ok());
+        assert_eq!(disk::read(fixture.movie()).unwrap(), b"next");
+        assert_eq!(disk::read_dir(fixture.0.join(PRIVATE)).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn truncated_file_aborts_stream_and_cannot_be_acknowledged() {
+        let fixture = Fixture::new();
+        let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        disk::write(fixture.movie(), b"original").unwrap();
+        let (key, _) = store.claim("a", "movie".into(), TOKEN, PATH).unwrap();
+        let path = format!("onecli/{key}");
+        let reader = store.access("a", &Method::GET, &path).unwrap();
+        disk::write(fixture.0.join(PRIVATE).join(key), b"short").unwrap();
+        assert!(reader.into_body().collect().await.is_err());
+        assert!(matches!(
+            store.access("a", &Method::DELETE, &path),
+            Err(Status::CONFLICT)
+        ));
+    }
+
+    #[test]
+    fn reject_unsafe_files_and_discard_oversize() {
+        let fixture = Fixture::new();
+        let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        let claim = |p: &str| store.claim("a", "movie".into(), TOKEN, p);
+        let movie = fixture.movie();
+        let other = fixture.0.join("other");
+        disk::write(&other, b"x").unwrap();
+        symlink(&other, &movie).unwrap();
+        assert!(matches!(claim(PATH), Err(Status::FORBIDDEN)));
+        disk::remove_file(&movie).unwrap();
+        disk::hard_link(&other, &movie).unwrap();
+        assert!(matches!(claim(PATH), Err(Status::FORBIDDEN)));
+        disk::remove_file(&movie).unwrap();
+        File::create(&movie).unwrap().set_len(MAX + 1).unwrap();
+        assert!(matches!(claim(PATH), Err(Status::PAYLOAD_TOO_LARGE)));
+        assert!(!movie.exists());
+        assert!(matches!(
+            claim(&format!("{ROOT}/{TOKEN}/../other")),
+            Err(Status::FORBIDDEN)
+        ));
+        assert!(matches!(
+            claim(&format!("{ROOT}/other/x")),
+            Err(Status::FORBIDDEN)
+        ));
+        assert!(matches!(
+            store.access("a", &Method::GET, "onecli/../other"),
+            Err(Status::BAD_REQUEST)
+        ));
+    }
+
+    #[test]
+    fn idle_and_restart_sweep() {
+        let fixture = Fixture::new();
+        let store = Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        disk::write(fixture.movie(), b"x").unwrap();
+        let (key, _) = store.claim("a", "movie".into(), TOKEN, PATH).unwrap();
+        let path = format!("onecli/{key}");
+        let reader = store.access("a", &Method::GET, &path).unwrap();
+        assert!(Store::open(File::open(&fixture.0).unwrap()).is_err());
+        store.expire();
+        assert!(fixture.0.join(PRIVATE).join(&key).exists());
+        drop(reader);
+        store.claims.lock().unwrap()[&key]
+            .state
+            .try_lock()
+            .unwrap()
+            .last -= IDLE;
+        store.expire();
+        assert!(!fixture.0.join(PRIVATE).join(&key).exists());
+        disk::write(fixture.movie(), b"x").unwrap();
+        drop(store);
+        Store::open(File::open(&fixture.0).unwrap()).unwrap();
+        assert!(!fixture.movie().exists());
+    }
+}
