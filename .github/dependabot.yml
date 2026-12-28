@@ -1,0 +1,9 @@
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /docker
+    target-branch: base/mini-v3.4.0
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: alpine
