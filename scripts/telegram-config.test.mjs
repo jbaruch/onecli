@@ -82,6 +82,30 @@ test("the supervisor propagates failures with an actionable diagnostic", () => {
   }
 });
 
+test("a failed TERM is reported and the supervisor still returns the child's status", () => {
+  const result = spawnSync(
+    "sh",
+    [
+      "-c",
+      `
+        kill() {
+          if [ "$1" = -TERM ]; then return 1; fi
+          command kill "$@"
+        }
+        . ./telegram-supervisor.sh
+      `,
+      "supervisor",
+      "sh",
+      "-c",
+      'kill -TERM "$PPID"; sleep 0.2; exit 37',
+    ],
+    { cwd, encoding: "utf8", timeout: 5000 },
+  );
+  assert.equal(result.status, 37);
+  assert.match(result.stderr, /Failed to send TERM/);
+  assert.match(result.stderr, /Check the listener address/);
+});
+
 test("container shutdown lets the server flush before the supervisor exits", async () => {
   const child = spawn(
     "./telegram-supervisor.sh",
