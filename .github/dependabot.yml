@@ -6,7 +6,7 @@ updates:
     target-branch: base/mini-v3.4.0
     schedule:
       interval: weekly
-    # GitHub documents limited multi-stage support. Keep the shared Telegram
-    # Alpine pin in the first FROM of gateway.Dockerfile (see #48).
+    # After #48 lands on the target branch, check that digest updates reach
+    # the first FROM in gateway.Dockerfile (telegram-base).
     allow:
       - dependency-name: alpine
