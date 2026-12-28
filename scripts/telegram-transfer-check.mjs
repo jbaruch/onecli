@@ -96,7 +96,7 @@ if (import.meta.main) {
     console.error(
       error instanceof CheckFailure
         ? error.message
-        : "Telegram transfer check failed.",
+        : "Telegram transfer check failed. Check the fixture, OneCLI session, and local Telegram route.",
     );
     process.exitCode = 1;
   }

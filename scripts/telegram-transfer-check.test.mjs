@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { checkTransfer } from "./telegram-transfer-check.mjs";
 
 const bytes = Buffer.alloc(20 * 1024 * 1024 + 1, 7);
@@ -75,4 +77,21 @@ test("a corrupt download stays unacknowledged", async () => {
     /digest/i,
   );
   assert.deepEqual(methods, ["POST", "POST", "GET"]);
+});
+
+test("malformed input gives the operator safe recovery steps", () => {
+  const script = fileURLToPath(
+    new URL("./telegram-transfer-check.mjs", import.meta.url),
+  );
+  const result = spawnSync(process.execPath, [script], {
+    input: "invalid-private-fixture",
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /check the fixture, OneCLI session, and local Telegram route/i,
+  );
+  assert.doesNotMatch(result.stderr, /private-fixture|SyntaxError/);
 });

@@ -1,6 +1,9 @@
 # OneCLI gateway — self-host image
 # Build context: repo root (run with `docker build -f docker/gateway.Dockerfile .`)
 
+# Keep the Telegram base first for the weekly Alpine update in .github/dependabot.yml.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS telegram-base
+
 # ──────────────────────────────────────────────
 # Stage 1a: Install cargo-chef
 # ──────────────────────────────────────────────
@@ -43,8 +46,6 @@ RUN cargo build --release --locked
 # Weekly base scan, rebuild and upstream SHA renewal: docs/telegram-local-bot-api.md.
 # Optional Bot API build. The upstream commit pins its TDLib submodule too.
 # BuildKit skips these stages for the default gateway target.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS telegram-base
-
 FROM telegram-base AS telegram-builder
 RUN apk add --no-cache clang cmake g++ git gperf linux-headers make openssl-dev zlib-dev
 WORKDIR /src
