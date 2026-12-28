@@ -21,12 +21,11 @@ pub(super) async fn launch() -> Result<()> {
     let (id, hash) = credentials()
         .await
         .map_err(|_| anyhow!("cannot read Telegram app credentials"))?;
-    let mut server = Command::new("/usr/local/bin/telegram-bot-api");
-    configure(&mut server, &id, &hash)?;
-    // The launcher is about to exec. Allow group access where TDLib
-    // explicitly requests it for the shared download mount.
+    let mut supervisor = Command::new("/usr/local/bin/telegram-supervisor");
+    configure(&mut supervisor, &id, &hash)?;
+    // Honor the shared group modes requested by TDLib on the download mount.
     unsafe { libc::umask(0o007) };
-    Err(server.exec()).context("cannot start Telegram Bot API server")
+    Err(supervisor.exec()).context("cannot start Telegram Bot API supervisor")
 }
 
 async fn credentials() -> Result<(Secret, Secret)> {
@@ -59,7 +58,7 @@ async fn read(rows: &[SecretRow], name: &str, org: &str, crypto: &CryptoService)
     crypto.decrypt(encrypted, &owner).await
 }
 
-fn configure(server: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
+fn configure(supervisor: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
     let id = id.expose();
     let hash = hash.expose();
     ensure!(
@@ -70,8 +69,10 @@ fn configure(server: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
         !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid Telegram API hash"
     );
-    // Even a diagnostic from the server can include a credential or bot path.
-    server.args([
+    // The supervisor inherits stderr for its fixed diagnostic and redirects
+    // the server's stderr before starting it.
+    supervisor.args([
+        "/usr/local/bin/telegram-bot-api",
         "--local",
         "--http-ip-address=172.30.251.2",
         "--dir=/var/lib/telegram",
@@ -79,13 +80,13 @@ fn configure(server: &mut Command, id: &Secret, hash: &Secret) -> Result<()> {
         "--files-dir=/var/lib/telegram/downloads",
         "--memory-verbosity=0",
     ]);
-    server
+    supervisor
         .env_clear()
         .env("TELEGRAM_API_ID", id)
         .env("TELEGRAM_API_HASH", hash)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     Ok(())
 }
 
@@ -133,24 +134,23 @@ mod tests {
     }
 
     #[test]
-    fn child_gets_only_app_values_and_cannot_log_them() {
+    fn supervisor_receives_only_app_values_and_fixed_server_command() {
         let mut child = Command::new("/bin/sh");
         child.env("SECRET_ENCRYPTION_KEY", "synthetic-parent-key");
         child.args([
             "-c",
             r#"
-            test "$#" = 5 || exit 4
-            test "$0" = --local || exit 5
-            test "$1" = --http-ip-address=172.30.251.2 || exit 9
-            test "$2" = --dir=/var/lib/telegram || exit 6
-            test "$3" = --temp-dir=/var/lib/telegram || exit 8
-            test "$4" = --files-dir=/var/lib/telegram/downloads || exit 7
-            test "$5" = --memory-verbosity=0 || exit 10
+            test "$#" = 6 || exit 4
+            test "$0" = /usr/local/bin/telegram-bot-api || exit 11
+            test "$1" = --local || exit 5
+            test "$2" = --http-ip-address=172.30.251.2 || exit 9
+            test "$3" = --dir=/var/lib/telegram || exit 6
+            test "$4" = --temp-dir=/var/lib/telegram || exit 8
+            test "$5" = --files-dir=/var/lib/telegram/downloads || exit 7
+            test "$6" = --memory-verbosity=0 || exit 10
             test "$TELEGRAM_API_ID" = 12345678 || exit 1
             test "$TELEGRAM_API_HASH" = aabbccdd || exit 2
             test -z "${SECRET_ENCRYPTION_KEY+x}" || exit 3
-            echo "$TELEGRAM_API_ID"
-            echo "$TELEGRAM_API_HASH" >&2
         "#,
         ]);
         configure(&mut child, &"12345678".into(), &"aabbccdd".into()).unwrap();

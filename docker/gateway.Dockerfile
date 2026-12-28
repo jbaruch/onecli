@@ -40,9 +40,12 @@ RUN cargo chef cook --release --recipe-path recipe.json
 COPY apps/gateway/ .
 RUN cargo build --release --locked
 
+# Weekly base scan, rebuild and upstream SHA renewal: docs/telegram-local-bot-api.md.
 # Optional Bot API build. The upstream commit pins its TDLib submodule too.
 # BuildKit skips these stages for the default gateway target.
-FROM alpine:3.24 AS telegram-builder
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS telegram-base
+
+FROM telegram-base AS telegram-builder
 RUN apk add --no-cache clang cmake g++ git gperf linux-headers make openssl-dev zlib-dev
 WORKDIR /src
 RUN git init && git remote add origin https://github.com/tdlib/telegram-bot-api.git && \
@@ -58,12 +61,13 @@ RUN CXX=clang++ CC=clang cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \
 
 # Separate runtime so the server inherits neither the CA volume nor the
 # gateway's health probe. A new named volume copies the directory ownership.
-FROM alpine:3.24 AS telegram
-RUN apk add --no-cache ca-certificates libstdc++ libssl3 libcrypto3 zlib netcat-openbsd && \
+FROM telegram-base AS telegram
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates libstdc++ libssl3 libcrypto3 zlib netcat-openbsd && \
     addgroup -S -g 10001 telegram && adduser -S -u 10001 -G telegram telegram && \
     mkdir -p /var/lib/telegram/downloads && chown -R telegram:telegram /var/lib/telegram
 COPY --from=telegram-builder /src/build/telegram-bot-api /usr/local/bin/telegram-bot-api
 COPY --from=builder /build/target/release/onecli-gateway /usr/local/bin/onecli-gateway
+COPY docker/telegram-supervisor.sh /usr/local/bin/telegram-supervisor
 USER telegram
 ENTRYPOINT ["/usr/local/bin/onecli-gateway"]
 CMD ["launch-telegram"]

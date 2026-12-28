@@ -66,7 +66,7 @@ struct Cli {
 #[cfg(unix)]
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Replace this process with the private local Telegram Bot API server.
+    /// Start the supervised private local Telegram Bot API server.
     LaunchTelegram,
 }
 

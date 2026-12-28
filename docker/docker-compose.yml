@@ -294,8 +294,8 @@ services:
     networks:
       - onecli
 
-  # Opt in with --profile telegram. The launcher replaces itself before
-  # the Bot API starts listening on the project network.
+  # Opt in with --profile telegram. Only the supervisor and the Bot API
+  # remain after the launcher reads the app credentials.
   telegram-bot-api:
     profiles: ["telegram"]
     build:

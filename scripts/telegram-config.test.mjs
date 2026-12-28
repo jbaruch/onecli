@@ -1,22 +1,111 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-test("the gateway has its own address on Telegram's private network", () => {
-  const overlay = readFileSync(
-    new URL("../docker/docker-compose.telegram.yml", import.meta.url),
-    "utf8",
+const cwd = fileURLToPath(new URL("../docker/", import.meta.url));
+
+test("the rendered Telegram stack connects two distinct addresses to the shared mount", () => {
+  const config = JSON.parse(
+    execFileSync(
+      "docker",
+      [
+        "compose",
+        "--env-file",
+        "/dev/null",
+        "-f",
+        "docker-compose.yml",
+        "-f",
+        "docker-compose.build.yml",
+        "-f",
+        "docker-compose.telegram.yml",
+        "--profile",
+        "telegram",
+        "config",
+        "--format",
+        "json",
+      ],
+      {
+        cwd,
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          TELEGRAM_BOT_ID: "123456789",
+          SECRET_ENCRYPTION_KEY: "fixture",
+          BETTER_AUTH_SECRET: "fixture",
+          CREDENTIAL_PEPPER_SECRET: "fixture",
+          GATEWAY_INTERNAL_SECRET: "fixture",
+        },
+      },
+    ),
   );
-  assert.match(overlay, /telegram-private:\n +ipv4_address: 172\.30\.251\.3\b/);
+  const gateway = config.services.gateway;
+  const server = config.services["telegram-bot-api"];
+  assert.equal(gateway.environment.ONECLI_TELEGRAM_LOCAL_BOT_ID, "123456789");
+  assert.equal(
+    gateway.networks["telegram-private"].ipv4_address,
+    "172.30.251.3",
+  );
+  assert.equal(
+    server.networks["telegram-private"].ipv4_address,
+    "172.30.251.2",
+  );
+  assert.ok(gateway.group_add.includes("10001"));
+  for (const service of [gateway, server]) {
+    assert.ok(
+      service.volumes.some(
+        (v) =>
+          v.source === "telegram-downloads" &&
+          v.target === "/var/lib/telegram/downloads",
+      ),
+    );
+  }
 });
 
-test("the server gates downloadFile on TDLib's pending queries", () => {
-  const patch = readFileSync(
-    new URL("../docker/telegram.patch", import.meta.url),
-    "utf8",
+test("the supervisor propagates failures with an actionable diagnostic", () => {
+  for (const code of [0, 23]) {
+    const result = spawnSync(
+      "./telegram-supervisor.sh",
+      [
+        "sh",
+        "-c",
+        `echo synthetic-token; echo synthetic-token >&2; exit ${code}`,
+      ],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(result.status, code);
+    assert.equal(result.stdout, "");
+    assert.doesNotMatch(result.stderr, /synthetic-token/);
+    if (code) assert.match(result.stderr, /Check the listener address/);
+    else assert.equal(result.stderr, "");
+  }
+});
+
+test("container shutdown lets the server flush before the supervisor exits", async () => {
+  const child = spawn(
+    "./telegram-supervisor.sh",
+    [
+      process.execPath,
+      "-e",
+      `
+    const fs = require("node:fs");
+    process.on("SIGTERM", () => {
+      fs.writeSync(3, "flushed");
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000);
+    fs.writeSync(3, "ready");
+  `,
+    ],
+    { cwd, stdio: ["ignore", "ignore", "pipe", "pipe"] },
   );
-  assert.match(
-    patch,
-    /if \(!file_download_listeners_\.empty\(\)\) \{\n\+ +return fail_query\(409,[\s\S]*?file_download_listeners_\[file_id\]\.push_back[\s\S]*?make_object<td_api::downloadFile>/,
-  );
+  const closed = once(child, "close");
+  const pipe = child.stdio[3];
+  const [ready] = await once(pipe, "data");
+  assert.equal(ready.toString(), "ready");
+  const flushed = once(pipe, "data");
+  child.kill("SIGTERM");
+  assert.equal((await flushed)[0].toString(), "flushed");
+  assert.deepEqual(await closed, [0, null]);
 });

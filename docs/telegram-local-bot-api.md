@@ -67,3 +67,45 @@ offset and confirm hosted `logOut` before enabling the route. Check local
 drain again, confirm local `logOut`, disable the route and wait at least ten
 minutes before logging in on the hosted service. Reconcile an ambiguous
 logout before switching. Never run both logins to test availability.
+
+## Test the patched server before cutover
+
+Use a disposable stack and a dedicated test bot already logged in locally.
+Choose two distinct uncached videos above 20 MiB with known SHA-256 digests.
+Run the following from the checkout on the test Docker context, setting
+`COMPOSE_PROJECT_NAME` to the test stack's project.
+Supply one JSON object on standard input from the test credential provider with
+a `token` and a two-element `files` array. Each entry supplies `file_id` and
+`sha256`. Keep it out of command arguments,
+shell history, and files. Use a fresh fixture for each run.
+
+```sh
+docker run --rm -i --read-only --user 10002:10002 --group-add 10001 \
+  --network "${COMPOSE_PROJECT_NAME}_telegram-private" \
+  --mount "type=volume,src=${COMPOSE_PROJECT_NAME}_telegram-downloads,dst=/var/lib/telegram/downloads,readonly" \
+  --entrypoint node "$(docker inspect --format '{{.Image}}' onecli-api)" \
+  --input-type=module -e "$(cat scripts/telegram-transfer-check.mjs)"
+```
+
+The check sends overlapping requests directly to the Bot API, verifies the
+busy response and subsequent slot reuse, and hashes the downloaded bytes as
+a different UID with only the shared group granting access. Dispose of the
+test stack and its volumes after the transfer.
+
+## Image maintenance
+
+Each week, and on relevant security advisories, the image maintainer compares
+the pinned Alpine digest with `docker buildx imagetools inspect alpine:3.24`
+and checks new tdlib/telegram-bot-api releases. The builder and runtime
+share the same base pin.
+Renew the Bot API commit in a focused change, inspect its TDLib submodule and
+reapply the patch. Rebuild with `--pull --no-cache` weekly so Alpine package
+fixes reach the image even when the source revision stays the same.
+
+The Telegram builder adds clang, cmake, g++, git, gperf, linux-headers, make,
+openssl-dev and zlib-dev. The server adds ca-certificates, libstdc++, libssl3,
+libcrypto3, zlib and netcat-openbsd. At each rebuild, run
+`scripts/scan-telegram-images.sh IMAGE` against the newly built runtime. It
+uses Trivy to scan the pinned Alpine base and the installed runtime packages.
+Inspect the complete resolved package versions with `docker run --rm --entrypoint apk IMAGE list --installed`.
+Repeat the transfer check after updates.
