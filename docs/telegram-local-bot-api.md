@@ -100,7 +100,12 @@ acknowledging, retries the busy file, then checks polling with no offset.
 The gateway reads the media under its normal UID and shared group. A 409 here
 verifies the client-visible limit. The gateway can return it before the
 request reaches TDLib, so this check cannot isolate the server's own limit.
-Dispose of the test stack and its volumes after the transfer.
+Before switching the receiving bot, run NanoClaw against this test stack with
+`TELEGRAM_LOCAL_DOWNLOADS=true`. Send Main a video larger than 20 MiB with
+distinct spoken phrases before and after 5:00. Confirm Main gets the early
+phrase in the transcript, the five-minute cutoff notice, and a subsequent
+message sent to the test bot. The late phrase should be absent. Dispose of
+the test stack and its volumes after the rehearsal.
 
 ## Image maintenance
 
