@@ -26,6 +26,20 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
   -f docker/docker-compose.telegram.yml --profile telegram config --quiet
 ```
 
+Before hosted `logOut`, check the receiving bot's existing grant on
+`api.telegram.org`. The stock Telegram Bot preset rewrites only method paths
+starting with `/bot`. File GET and DELETE also need injection on `/file/bot`.
+Use regex injection on the same vaulted secret in place of `pathTemplate`:
+
+| Setting           | Value                               |
+| ----------------- | ----------------------------------- |
+| `pathRegex`       | `^(/file)?/bot<ID>:onecli-managed/` |
+| `pathReplacement` | `$1/bot{value}/`                    |
+
+Replace `<ID>` with the receiving bot's numeric ID. Confirm policy permits
+the method call and the file GET and DELETE for the consuming session. Run
+the transfer rehearsal below with the equivalent grant on the test bot.
+
 Reserve `172.30.251.0/29` for the private network. Only the server and gateway
 join it. The listener binds only to `172.30.251.2:8081`. The private client
 pins that address for `telegram-bot-api`, disables redirects and ignores
