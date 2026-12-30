@@ -9,12 +9,14 @@
  #include <cstdlib>
  #include <utility>
 
-@@ -9914,10 +9916,11 @@ void Client::on_update_file(object_ptr<td_api::file> file) {
+@@ -9914,10 +9916,13 @@ void Client::on_update_file(object_ptr<td_api::file> file) {
    if (!is_file_being_downloaded(file_id)) {
      return;
    }
 -  if (!parameters_->local_mode_ && file->local_->downloaded_size_ > MAX_DOWNLOAD_FILE_SIZE) {
-+  if (file->local_->downloaded_size_ > 2000000000) {
++  const auto &query = file_download_listeners_.find(file_id)->second.front();
++  const auto limit = query->arg("onecli_large_video") == "true" ? MAX_VIDEO_DOWNLOAD_SIZE : MAX_DOWNLOAD_FILE_SIZE;
++  if (file->local_->downloaded_size_ > limit) {
      if (file->local_->is_downloading_active_) {
        send_request(make_object<td_api::cancelDownloadFile>(file_id, false),
                     td::make_unique<TdOnCancelDownloadFileCallback>());
@@ -22,7 +24,7 @@
      }
      return on_file_download(file_id, td::Status::Error(400, "Bad Request: file is too big"));
    }
-@@ -11342,9 +11345,9 @@ td_api::object_ptr<td_api::InputFile> Client::get_input_file(const Query *query,
+@@ -11342,9 +11347,9 @@ td_api::object_ptr<td_api::InputFile> Client::get_input_file(const Query *query,
                                                               td::Slice file_id, bool force_file) const {
    if (!file_id.empty()) {
      if (parameters_->local_mode_) {
@@ -35,29 +37,51 @@
        }
      }
      td::Slice attach_protocol{"attach://"};
-@@ -17816,12 +17819,20 @@ td::Status Client::process_get_file_query(PromisedQueryPtr &query) {
+@@ -17816,14 +17821,30 @@ td::Status Client::process_get_file_query(PromisedQueryPtr &query) {
  }
 
  void Client::do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query) {
 -  if (!parameters_->local_mode_ &&
 -      td::max(file->expected_size_, file->local_->downloaded_size_) > MAX_DOWNLOAD_FILE_SIZE) {  // speculative check
-+  if (td::max(file->expected_size_, file->local_->downloaded_size_) > 2000000000) {  // speculative check
++  const bool large = query->arg("onecli_large_video") == "true";
++  const auto limit = large ? MAX_VIDEO_DOWNLOAD_SIZE : MAX_DOWNLOAD_FILE_SIZE;
++  if (td::max(file->size_, td::max(file->expected_size_, file->local_->downloaded_size_)) > limit) {
      return fail_query(400, "Bad Request: file is too big", std::move(query));
    }
 
    auto file_id = file->id_;
 +  // The HTTP peer can disconnect before TDLib finishes the previous query.
-+  if (!file_download_listeners_.empty()) {
++  int active = 0;
++  for (const auto &entry : file_download_listeners_) {
++    if ((entry.second.front()->arg("onecli_large_video") == "true") == large) {
++      ++active;
++    }
++  }
++  if (is_file_being_downloaded(file_id) || active >= (large ? 1 : ORDINARY_DOWNLOAD_SLOTS)) {
 +    return fail_query(409, "Conflict: another download is active", std::move(query));
 +  }
 +  struct statvfs space;
 +  if (statvfs("/var/lib/telegram/downloads", &space) != 0 ||
-+      space.f_bavail * space.f_frsize < 2000000000 || space.f_favail < 16) {
++      space.f_bavail * space.f_frsize < static_cast<unsigned long long>(limit) || space.f_favail < 16) {
 +    return fail_query(507, "Insufficient download storage", std::move(query));
 +  }
    file_download_listeners_[file_id].push_back(std::move(query));
-   send_request(make_object<td_api::downloadFile>(file_id, 1, 0, 0, false),
+-  send_request(make_object<td_api::downloadFile>(file_id, 1, 0, 0, false),
++  send_request(make_object<td_api::downloadFile>(file_id, 1, 0, limit + 1, false),
                 td::make_unique<TdOnDownloadFileCallback>(this, file_id));
+ }
+
+--- a/telegram-bot-api/Client.h
++++ b/telegram-bot-api/Client.h
+@@ -70,6 +70,8 @@ class Client final : public WebhookActor::Callback {
+   static constexpr int32 GENERAL_FORUM_TOPIC_ID = 1;
+
+   static constexpr int32 MAX_CERTIFICATE_FILE_SIZE = 3 << 20;
++  static constexpr int32 MAX_VIDEO_DOWNLOAD_SIZE = 2000000000;
++  static constexpr int32 ORDINARY_DOWNLOAD_SLOTS = 2;
+   static constexpr int32 MAX_DOWNLOAD_FILE_SIZE = 20 << 20;
+
+   static constexpr int32 MAX_CONCURRENTLY_SENT_CHAT_MESSAGES = 310;  // some unreasonably big value
 --- a/td/tdutils/td/utils/port/path.cpp
 +++ b/td/tdutils/td/utils/port/path.cpp
 @@ -21,6 +21,7 @@

@@ -4,10 +4,11 @@ use crate::response;
 use context::ForwardResponseBody;
 use hyper::{HeaderMap, Method, Response, StatusCode as Status};
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 use std::{
     net::{IpAddr, Ipv4Addr},
     sync::OnceLock,
-    time::Duration,
 };
 
 #[cfg(target_os = "linux")]
@@ -205,10 +206,10 @@ impl Local {
             if download { Method::POST } else { method },
             format!("http://telegram-bot-api:8081/bot{token}/{name}"),
         );
-        let id = if download {
-            let id = file_id(query, body).await?;
-            request = request.json(&json!({"file_id":id}));
-            Some(id)
+        let file_request = if download {
+            let file = FileRequest::parse(query, body).await?;
+            request = request.json(&file);
+            Some(file)
         } else {
             if let Some(ty) = headers.get("content-type") {
                 request = request.header("content-type", ty)
@@ -220,9 +221,11 @@ impl Local {
             request = request.body(body);
             None
         };
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file_request, vault);
         #[cfg(target_os = "linux")]
-        let _stage = if let Some(id) = &id {
-            match self.files.reserve(vault, id)? {
+        let _stage = if let Some(file) = &file_request {
+            match self.files.reserve(vault, file)? {
                 files::Reservation::Stage(permit) => Some(permit),
                 files::Reservation::Replay(value) => return Ok(response::json(Status::OK, value)),
             }
@@ -298,8 +301,8 @@ impl Local {
             return Err(Status::BAD_GATEWAY);
         }
         #[cfg(target_os = "linux")]
-        if let Some(id) = id {
-            let reply = self.files.claim(vault, id, token, value)?;
+        if let Some(file) = &file_request {
+            let reply = self.files.claim(vault, file, token, value)?;
             return Ok(response::json(status, reply));
         }
         validate_reply(&value, token)?;
@@ -331,20 +334,41 @@ fn has_local_file_path(value: &Value) -> bool {
 
 // Normalize getFile so the ID reserved by the gateway is exactly what the
 // server receives, even with conflicting query and body parameters.
-async fn file_id(query: &str, body: reqwest::Body) -> Result<String, Status> {
-    let bytes = crate::body::buffer_body(body)
-        .await
-        .map_err(|_| Status::BAD_REQUEST)?;
-    let id = if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-        value["file_id"].as_str().map(String::from)
-    } else {
-        form_urlencoded::parse(&bytes)
-            .chain(form_urlencoded::parse(query.as_bytes()))
-            .find(|(k, _)| k == "file_id")
-            .map(|(_, id)| id.into_owned())
-    };
-    id.filter(|id| !id.is_empty() && id.len() <= 4096)
-        .ok_or(Status::BAD_REQUEST)
+#[derive(serde::Serialize)]
+struct FileRequest {
+    file_id: String,
+    onecli_large_video: bool,
+}
+
+impl FileRequest {
+    async fn parse(query: &str, body: reqwest::Body) -> Result<Self, Status> {
+        let bytes = crate::body::buffer_body(body)
+            .await
+            .map_err(|_| Status::BAD_REQUEST)?;
+        let (id, large) = if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+            (
+                value["file_id"].as_str().map(String::from),
+                value["onecli_large_video"] == true,
+            )
+        } else {
+            let mut fields =
+                form_urlencoded::parse(&bytes).chain(form_urlencoded::parse(query.as_bytes()));
+            let id = fields
+                .clone()
+                .find(|(k, _)| k == "file_id")
+                .map(|(_, id)| id.into_owned());
+            let large = fields
+                .find(|(k, _)| k == "onecli_large_video")
+                .is_some_and(|(_, v)| v == "true");
+            (id, large)
+        };
+        Ok(Self {
+            file_id: id
+                .filter(|id| !id.is_empty() && id.len() <= 4096)
+                .ok_or(Status::BAD_REQUEST)?,
+            onecli_large_video: large,
+        })
+    }
 }
 
 #[cfg(test)]

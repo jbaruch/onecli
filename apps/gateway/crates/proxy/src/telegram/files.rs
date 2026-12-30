@@ -1,6 +1,6 @@
 //! One process owns the mount's claims. Paths returned by TDLib are untrusted.
 //! All operations below the trusted mount are relative to open directories.
-use super::{validate_reply, Reply, Status, ROOT};
+use super::{validate_reply, FileRequest, Reply, Status, ROOT};
 use context::{BodyError, BodyStream};
 use http_body_util::{Either, Full, StreamBody};
 use hyper::{
@@ -25,20 +25,43 @@ use tokio::{
 use uuid::Uuid;
 
 const MAX: u64 = 2_000_000_000;
+const ORDINARY_MAX: u64 = 20 << 20;
+const ORDINARY_SLOTS: usize = 2;
 const IDLE: Duration = Duration::from_secs(900);
 const PRIVATE: &str = ".claims";
 
 pub(super) struct Store {
     root: File,
     private: File,
-    staging: AsyncMutex<()>,
+    staging: Mutex<HashMap<String, bool>>,
     readers: Arc<tokio::sync::Semaphore>,
     claims: Mutex<HashMap<String, Claim>>,
 }
 
 pub(super) enum Reservation<'a> {
-    Stage(tokio::sync::MutexGuard<'a, ()>),
+    Stage(Stage<'a>),
     Replay(Value),
+}
+
+pub(super) struct Stage<'a> {
+    store: &'a Store,
+    id: &'a str,
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        self.store.staging.lock().unwrap().remove(self.id);
+    }
+}
+
+impl FileRequest {
+    fn limit(&self) -> u64 {
+        if self.onecli_large_video {
+            MAX
+        } else {
+            ORDINARY_MAX
+        }
+    }
 }
 
 struct Claim {
@@ -143,20 +166,31 @@ impl Store {
         Ok(Self {
             root,
             private,
-            staging: AsyncMutex::new(()),
+            staging: Mutex::default(),
             readers: Arc::new(tokio::sync::Semaphore::new(4)),
             claims: Mutex::default(),
         })
     }
 
-    pub(super) fn reserve(&self, vault: &str, id: &str) -> Result<Reservation<'_>, Status> {
-        let permit = self.staging.try_lock().map_err(|_| Status::CONFLICT)?;
+    pub(super) fn reserve<'a>(
+        &'a self,
+        vault: &str,
+        file: &'a FileRequest,
+    ) -> Result<Reservation<'a>, Status> {
+        let id = file.file_id.as_str();
+        let mut staging = self.staging.lock().unwrap();
+        if staging.contains_key(id) {
+            return Err(Status::CONFLICT);
+        }
         let mut claims = self.claims.lock().unwrap();
         if let Some((handle, claim)) = claims.iter().find(|(_, claim)| claim.id == id) {
             let mut state = claim.state.try_lock().map_err(|_| Status::CONFLICT)?;
             if state.last.elapsed() < IDLE {
                 if claim.vault != vault {
                     return Err(Status::CONFLICT);
+                }
+                if claim.len > file.limit() {
+                    return Err(Status::PAYLOAD_TOO_LARGE);
                 }
                 state.last = Instant::now();
                 return Ok(Reservation::Replay(claim.reply.clone()));
@@ -167,20 +201,34 @@ impl Store {
             let handle = handle.clone();
             claims.remove(&handle);
         }
+        let slots = if file.onecli_large_video {
+            1
+        } else {
+            ORDINARY_SLOTS
+        };
+        if staging
+            .values()
+            .filter(|&&large| large == file.onecli_large_video)
+            .count()
+            >= slots
+        {
+            return Err(Status::CONFLICT);
+        }
         let stat = fs::fstatvfs(&self.root).map_err(|_| Status::INSUFFICIENT_STORAGE)?;
-        if claims.len() >= 4096
-            || stat.f_bavail.saturating_mul(stat.f_frsize) < MAX
+        if claims.len() + staging.len() >= 4096
+            || stat.f_bavail.saturating_mul(stat.f_frsize) < file.limit()
             || stat.f_favail < 16
         {
             return Err(Status::INSUFFICIENT_STORAGE);
         }
-        Ok(Reservation::Stage(permit))
+        staging.insert(id.to_owned(), file.onecli_large_video);
+        Ok(Reservation::Stage(Stage { store: self, id }))
     }
 
     pub(super) fn claim(
         &self,
         vault: &str,
-        id: String,
+        file: &FileRequest,
         token: &str,
         mut reply: Value,
     ) -> Result<Value, Status> {
@@ -214,7 +262,7 @@ impl Store {
             remove(&self.private, &handle)?;
             return Err(Status::FORBIDDEN);
         }
-        if len > MAX {
+        if len > file.limit() {
             remove(&self.private, &handle)?;
             return Err(Status::PAYLOAD_TOO_LARGE);
         }
@@ -228,7 +276,7 @@ impl Store {
             Claim {
                 vault: vault.into(),
                 reply: reply.clone(),
-                id,
+                id: file.file_id.clone(),
                 inode,
                 len,
                 state,
@@ -256,7 +304,8 @@ impl Store {
             state.last.elapsed() < IDLE
                 || (!state.deleted && remove(&self.private, handle).is_err())
         });
-        if let Ok(_permit) = self.staging.try_lock() {
+        let staging = self.staging.lock().unwrap();
+        if staging.is_empty() {
             if sweep(&self.root, false, 0).is_err() {
                 tracing::warn!("Telegram orphan cleanup failed")
             }
@@ -520,22 +569,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_get_file_retry_and_ack() {
+    async fn ordinary_files_finish_during_large_get_file_then_video_replays_and_acks() {
         use axum::{routing::post, Json, Router};
         use serde_json::json;
         let fixture = Fixture::new();
         let files = Store::open(File::open(&fixture.0).unwrap()).unwrap();
         let bytes = vec![73u8; 21 * 1024 * 1024];
         disk::write(fixture.movie(), &bytes).unwrap();
+        for id in ["photo", "document"] {
+            disk::write(fixture.movie().with_file_name(id), id.as_bytes()).unwrap();
+        }
+        File::create(fixture.movie().with_file_name("oversize"))
+            .unwrap()
+            .set_len(ORDINARY_MAX + 1)
+            .unwrap();
         // A test-only HTTP proxy captures the private client's request.
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy =
             reqwest::Proxy::all(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let both_ordinary = Arc::new(tokio::sync::Barrier::new(2));
         let app = Router::new().route(
             "/bot42:fixture/getFile",
-            post(|Json(body): Json<serde_json::Value>| async move {
-                assert_eq!(body, json!({"file_id":"movie"}));
-                Json(json!({"ok":true,"result":{"file_id":"canonical-movie","file_unique_id":"unique","file_path":PATH}}))
+            post({
+                let started = started.clone();
+                let release = release.clone();
+                move |Json(body): Json<Value>| {
+                    let (started, release, both) = (started.clone(), release.clone(), both_ordinary.clone());
+                    async move {
+                        let id = body["file_id"].as_str().unwrap();
+                        assert_eq!(body["onecli_large_video"], id == "movie");
+                        match id {
+                            "movie" => {
+                                started.notify_one();
+                                release.notified().await;
+                            }
+                            "photo" | "document" => { both.wait().await; }
+                            "oversize" => {}
+                            _ => panic!("unexpected fixture"),
+                        }
+                        Json(json!({"ok":true,"result":{"file_id":format!("canonical-{id}"),"file_unique_id":id,
+                            "file_path":format!("{ROOT}/{TOKEN}/video/{id}")}}))
+                    }
+                }
             }),
         );
         let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
@@ -549,7 +626,7 @@ mod tests {
                 .unwrap(),
         };
         let headers = hyper::HeaderMap::new();
-        let get_file = |vault| {
+        let request = |vault, id: &str, large| {
             local.send(
                 super::super::Target {
                     file: false,
@@ -559,11 +636,65 @@ mod tests {
                 vault,
                 Method::POST,
                 &headers,
-                r#"{"file_id":"movie"}"#.into(),
+                if large {
+                    json!({"file_id":id, "onecli_large_video":true})
+                } else {
+                    json!({"file_id":id})
+                }
+                .to_string()
+                .into(),
                 || (),
             )
         };
-        let reply = get_file("a").await.unwrap();
+        let get_file = |vault| request(vault, "movie", true);
+        let store = &local.files;
+        let ordinary = |id: &'static str| async move {
+            let response = request("b", id, false).await.unwrap();
+            let data = response.into_body().collect().await.unwrap().to_bytes();
+            let reply: Value = serde_json::from_slice(&data).unwrap();
+            let path = reply["result"]["file_path"].as_str().unwrap();
+            let bytes = store
+                .access("b", &Method::GET, path)
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(&bytes[..], id.as_bytes());
+            assert_eq!(
+                store.access("b", &Method::DELETE, path).unwrap().status(),
+                204
+            );
+        };
+        let foreground = async {
+            started.notified().await;
+            assert!(matches!(
+                request("b", "movie", false).await,
+                Err(Status::CONFLICT)
+            ));
+            assert!(matches!(
+                request("a", "next-video", true).await,
+                Err(Status::CONFLICT)
+            ));
+            tokio::join!(ordinary("photo"), ordinary("document"));
+            assert!(matches!(
+                request("b", "oversize", false).await,
+                Err(Status::PAYLOAD_TOO_LARGE)
+            ));
+            assert!(!fixture.movie().with_file_name("oversize").exists());
+            release.notify_one();
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(get_file("a"), foreground)
+        })
+        .await
+        .unwrap();
+        let reply = reply.unwrap();
+        assert!(matches!(
+            request("a", "movie", false).await,
+            Err(Status::PAYLOAD_TOO_LARGE)
+        ));
         task.abort();
         let _ = task.await;
         let data = reply.into_body().collect().await.unwrap().to_bytes();
@@ -573,7 +704,6 @@ mod tests {
         assert!(path.starts_with("onecli/"));
         assert_eq!(body["result"]["file_size"], bytes.len());
         assert!(!fixture.movie().exists());
-        let store = &local.files;
         assert!(matches!(get_file("b").await, Err(Status::CONFLICT)));
         let get = || store.access("a", &Method::GET, path);
         let ack = || store.access("a", &Method::DELETE, path);
@@ -632,7 +762,15 @@ mod tests {
     }
 
     fn claim_file(store: &Store, id: &str, path: &str) -> Result<String, Status> {
-        let reply = store.claim("a", id.into(), TOKEN, json!({"result":{"file_path":path}}))?;
+        let reply = store.claim(
+            "a",
+            &FileRequest {
+                file_id: id.into(),
+                onecli_large_video: false,
+            },
+            TOKEN,
+            json!({"result":{"file_path":path}}),
+        )?;
         Ok(reply["result"]["file_path"]
             .as_str()
             .unwrap()

@@ -34,7 +34,7 @@ export async function checkTransfer({ bot_id, files }, request = fetch) {
     call(`${bot}/getFile`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ file_id }),
+      body: JSON.stringify({ file_id, onecli_large_video: true }),
     });
 
   async function verifyAndAck(reply, fixture) {

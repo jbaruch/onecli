@@ -20,6 +20,7 @@ test("a caller with only a bot ID verifies both downloads and acknowledges befor
     assert.equal(options.redirect, "error");
     if (pathname === "/bot42:onecli-managed/getFile") {
       const { file_id } = JSON.parse(options.body);
+      assert.equal(JSON.parse(options.body).onecli_large_video, true);
       trace.push(file_id);
       if (file_id === "second" && busy) {
         busy = false;

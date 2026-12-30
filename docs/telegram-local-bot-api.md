@@ -50,13 +50,16 @@ Keep the session volume private to UID 10001. Exclude both Telegram volumes
 from ordinary backups because their names below the mount can contain bot
 tokens. Only downloads are shared with the gateway via GID 10001. The shared
 tmpfs has a 4 GiB ceiling and 8,192 inodes. Budget RAM for its contents.
-The handler reserves room for a full 2,000,000,000-byte download before
-staging one file at a time and allows four simultaneous readers across files.
+One marked video (up to 2,000,000,000 bytes) and two ordinary files (up to
+20 MiB each) can stage concurrently. Each admission checks free space for
+its byte limit. Up to four readers can stream claimed files at once.
 It needs Linux openat2 and one gateway process per mount.
 
 ## Client contract
 
-1. Call `getFile` with a JSON, form or query `file_id`. A successful response
+1. Call `getFile` with a JSON, form or query `file_id`. Mark a large video
+   with `onecli_large_video: true`. Unmarked requests use the ordinary limit,
+   including when Telegram omits the size. A successful response
    has the actual length and `file_path` set to `onecli/<handle>`. After a
    client restart, repeat `getFile` with the same ID and vault to recover
    the unacknowledged handle and read the staged bytes from the start. A busy
