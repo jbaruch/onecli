@@ -54,6 +54,7 @@ RUN git init && git remote add origin https://github.com/tdlib/telegram-bot-api.
     git checkout --detach FETCH_HEAD && git submodule update --init --depth 1
 # Enforce OneCLI policy where decoded input files are resolved (including
 # nested JSON in multipart uploads), and share only downloaded media by GID.
+COPY docker/telegram-downloads.h /src/telegram-bot-api/
 COPY docker/telegram.patch /src/
 RUN git apply telegram.patch
 RUN CXX=clang++ CC=clang cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \

@@ -51,8 +51,8 @@ from ordinary backups because their names below the mount can contain bot
 tokens. Only downloads are shared with the gateway via GID 10001. The shared
 tmpfs has a 4 GiB ceiling and 8,192 inodes. Budget RAM for its contents.
 One marked video (up to 2,000,000,000 bytes) and two ordinary files (up to
-20 MiB each) can stage concurrently. Each admission checks free space for
-its byte limit. Up to four readers can stream claimed files at once.
+20 MiB each) can stage concurrently. The Bot API checks free space for all active downloads’ remaining
+bytes, including the final TDLib part, before admitting another request. Up to four readers can stream claimed files at once.
 It needs Linux openat2 and one gateway process per mount.
 
 ## Client contract

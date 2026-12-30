@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -134,4 +137,24 @@ test("container shutdown lets the server flush before the supervisor exits", asy
   child.kill("SIGTERM");
   assert.equal((await flushed)[0].toString(), "flushed");
   assert.deepEqual(await closed, [0, null]);
+});
+
+test("the Bot API reserves slots and remaining bytes across active downloads", () => {
+  const dir = mkdtempSync(join(tmpdir(), "telegram-downloads-"));
+  try {
+    const binary = join(dir, "test");
+    execFileSync(
+      "c++",
+      [
+        "-std=c++17",
+        "../scripts/fixtures/telegram-downloads.cpp",
+        "-o",
+        binary,
+      ],
+      { cwd },
+    );
+    execFileSync(binary);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -214,11 +214,8 @@ impl Store {
         {
             return Err(Status::CONFLICT);
         }
-        let stat = fs::fstatvfs(&self.root).map_err(|_| Status::INSUFFICIENT_STORAGE)?;
-        if claims.len() + staging.len() >= 4096
-            || stat.f_bavail.saturating_mul(stat.f_frsize) < file.limit()
-            || stat.f_favail < 16
-        {
+        // The Bot API accounts for free space and outstanding TDLib writes.
+        if claims.len() + staging.len() >= 4096 {
             return Err(Status::INSUFFICIENT_STORAGE);
         }
         staging.insert(id.to_owned(), file.onecli_large_video);
@@ -305,10 +302,8 @@ impl Store {
                 || (!state.deleted && remove(&self.private, handle).is_err())
         });
         let staging = self.staging.lock().unwrap();
-        if staging.is_empty() {
-            if sweep(&self.root, false, 0).is_err() {
-                tracing::warn!("Telegram orphan cleanup failed")
-            }
+        if staging.is_empty() && sweep(&self.root, false, 0).is_err() {
+            tracing::warn!("Telegram orphan cleanup failed")
         }
     }
 
