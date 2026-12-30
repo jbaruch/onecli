@@ -113,6 +113,7 @@ pub type BodyStream =
 /// only: the client sees a broken transfer.
 #[derive(Debug)]
 pub enum BodyError {
+    LocalFile,
     /// The upstream's own failure.
     Upstream(reqwest::Error),
     /// The gateway cut it: its agent session ended or ran out.
@@ -125,6 +126,7 @@ pub enum BodyError {
 impl std::fmt::Display for BodyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LocalFile => f.write_str("local file transfer interrupted"),
             Self::Upstream(error) => error.fmt(f),
             Self::SessionOver => f.write_str("the agent session is over; the response was cut"),
             Self::SessionPaused => f.write_str("the agent session is paused; the response was cut"),
@@ -136,7 +138,7 @@ impl std::error::Error for BodyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Upstream(error) => Some(error),
-            Self::SessionOver | Self::SessionPaused => None,
+            Self::LocalFile | Self::SessionOver | Self::SessionPaused => None,
         }
     }
 }

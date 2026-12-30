@@ -1,6 +1,9 @@
 # OneCLI gateway — self-host image
 # Build context: repo root (run with `docker build -f docker/gateway.Dockerfile .`)
 
+# Keep the Telegram base first for the weekly Alpine update in .github/dependabot.yml.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS telegram-base
+
 # ──────────────────────────────────────────────
 # Stage 1a: Install cargo-chef
 # ──────────────────────────────────────────────
@@ -39,6 +42,37 @@ COPY --from=planner /build/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY apps/gateway/ .
 RUN cargo build --release --locked
+
+# Weekly base scan, rebuild and upstream SHA renewal: docs/telegram-local-bot-api.md.
+# Optional Bot API build. The upstream commit pins its TDLib submodule too.
+# BuildKit skips these stages for the default gateway target.
+FROM telegram-base AS telegram-builder
+RUN apk add --no-cache clang cmake g++ git gperf linux-headers make openssl-dev zlib-dev
+WORKDIR /src
+RUN git init && git remote add origin https://github.com/tdlib/telegram-bot-api.git && \
+    git fetch --depth 1 origin 5df614c91dab8662cfbb24a501ec89949fdcfebb && \
+    git checkout --detach FETCH_HEAD && git submodule update --init --depth 1
+# Enforce OneCLI policy where decoded input files are resolved (including
+# nested JSON in multipart uploads), and share only downloaded media by GID.
+COPY docker/telegram-downloads.h /src/telegram-bot-api/
+COPY docker/telegram.patch /src/
+RUN git apply telegram.patch
+RUN CXX=clang++ CC=clang cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build build --target telegram-bot-api --parallel 3 && \
+    strip build/telegram-bot-api
+
+# Separate runtime so the server inherits neither the CA volume nor the
+# gateway's health probe. A new named volume copies the directory ownership.
+FROM telegram-base AS telegram
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates libstdc++ libssl3 libcrypto3 zlib netcat-openbsd && \
+    addgroup -S -g 10001 telegram && adduser -S -u 10001 -G telegram telegram && \
+    mkdir -p /var/lib/telegram/downloads && chown -R telegram:telegram /var/lib/telegram
+COPY --from=telegram-builder /src/build/telegram-bot-api /usr/local/bin/telegram-bot-api
+COPY --from=builder /build/target/release/onecli-gateway /usr/local/bin/onecli-gateway
+COPY docker/telegram-supervisor.sh /usr/local/bin/telegram-supervisor
+USER telegram
+ENTRYPOINT ["/usr/local/bin/onecli-gateway"]
+CMD ["launch-telegram"]
 
 # ──────────────────────────────────────────────
 # Stage 2: Minimal runtime image

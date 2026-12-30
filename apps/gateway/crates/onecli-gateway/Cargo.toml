@@ -21,6 +21,7 @@ db = { path = "../db" }
 dbproxy = { path = "../dbproxy" }
 external-source = { path = "../external-source" }
 proxy = { path = "../proxy" }
+secret = { path = "../secret" }
 server = { path = "../server" }
 shutdown = { path = "../shutdown" }
 telemetry = { path = "../telemetry" }

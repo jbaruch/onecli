@@ -1,0 +1,12 @@
+version: 2
+# On this fork, enable Dependabot version updates in Settings > Advanced Security.
+updates:
+  - package-ecosystem: docker
+    directory: /docker
+    target-branch: base/mini-v3.4.0
+    schedule:
+      interval: weekly
+    # After #48 lands on the target branch, check that digest updates reach
+    # the first FROM in gateway.Dockerfile (telegram-base).
+    allow:
+      - dependency-name: alpine

@@ -1,0 +1,15 @@
+# Add this overlay only at coordinated cutover, with --profile telegram.
+services:
+  gateway:
+    environment:
+      ONECLI_TELEGRAM_LOCAL_BOT_ID: ${TELEGRAM_BOT_ID:?set the receiving bot numeric ID}
+    group_add: ["10001"]
+    volumes:
+      - type: volume
+        source: telegram-downloads
+        target: /var/lib/telegram/downloads
+        volume:
+          nocopy: true
+    networks:
+      telegram-private:
+        ipv4_address: 172.30.251.3

@@ -9,6 +9,8 @@
 //! `onecli-gateway` binary in this crate passes [`Hooks::default`], which adds
 //! none. A build that carries more code passes its own.
 
+#[cfg(unix)]
+mod telegram;
 mod wiring;
 
 pub use wiring::{Deployment, Hooks, SharedStores, SHARED_STORE_SETTING};
@@ -34,6 +36,10 @@ use server::{Entrypoint, GatewayServer};
     about = "OneCLI MITM gateway for credential injection"
 )]
 struct Cli {
+    #[cfg(unix)]
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Port to listen on.
     #[arg(long, default_value = "10255")]
     port: u16,
@@ -55,6 +61,13 @@ struct Cli {
     /// back through `GATEWAY_CA_KEY` / `GATEWAY_CA_CERT`. Needs no database.
     #[arg(long)]
     generate_ca: bool,
+}
+
+#[cfg(unix)]
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Start the supervised private local Telegram Bot API server.
+    LaunchTelegram,
 }
 
 /// Cap on the final telemetry flush, inside the overall shutdown budget.
@@ -81,6 +94,12 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     ca::install_crypto_provider();
 
     let cli = Cli::parse();
+
+    // Before tracing, CA initialization, session handling or any listener.
+    #[cfg(unix)]
+    if let Some(Command::LaunchTelegram) = cli.command {
+        return telegram::launch().await;
+    }
 
     // Healthcheck self-probe: before the tracing stack (silent output) and
     // after the rustls provider install above (reqwest needs it). Exits.
@@ -238,6 +257,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         shared_store.as_deref(),
     ))
     .await;
+    proxy::telegram::start()?;
     let telemetry_pool = pool.clone();
     // The pool itself moves into the PolicyEngine below, and that moves into
     // the server, so the shutdown sequence needs its own handle to close it.

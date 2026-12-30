@@ -294,10 +294,64 @@ services:
     networks:
       - onecli
 
+  # Opt in with --profile telegram. Only the supervisor and the Bot API
+  # remain after the launcher reads the app credentials.
+  telegram-bot-api:
+    profiles: ["telegram"]
+    build:
+      context: ..
+      dockerfile: docker/gateway.Dockerfile
+      target: telegram
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-onecli}:${POSTGRES_PASSWORD:-onecli}@postgres:5432/${POSTGRES_DB:-onecli}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?put SECRET_ENCRYPTION_KEY in the .env beside this file (head -c 32 /dev/urandom | base64), or install via https://onecli.sh/install}
+      SECRET_ENCRYPTION_KEYS_OLD: ${SECRET_ENCRYPTION_KEYS_OLD:-}
+    volumes:
+      - telegram-data:/var/lib/telegram
+      - type: volume
+        source: telegram-downloads
+        target: /var/lib/telegram/downloads
+        volume:
+          nocopy: true
+    networks:
+      onecli: {}
+      telegram-private:
+        ipv4_address: 172.30.251.2
+    healthcheck:
+      # Probe the local socket without sending a bot token or calling Telegram.
+      test: ["CMD-SHELL", "test -w /var/lib/telegram/downloads && nc -z -w 2 172.30.251.2 8081"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
 volumes:
+  telegram-data:
+  # Shared by the two UIDs only. Limit both staged bytes and small files.
+  telegram-downloads:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=4096m,nr_inodes=8192,uid=10001,gid=10001,mode=0770,nodev,nosuid,noexec"
   pgdata:
   app-data:
 
 networks:
+  telegram-private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.251.0/29
   onecli:
     driver: bridge
